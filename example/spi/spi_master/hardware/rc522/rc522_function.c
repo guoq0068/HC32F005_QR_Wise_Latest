@@ -1089,6 +1089,9 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 	uint8_t addr = gGunmaSetting.sector_no * 4; // 所在扇区的地址
 
 	uint8_t blockIndex = 0;
+	uint8_t needWriteAllBlocks = 0;   /* 扇区满淘汰时，block0/1/2 内容均变化，需整段写回 */
+	uint8_t sectorBase = 0;            /* 滚码扇区基址（块地址），淘汰时用于整段写回 */
+	uint8_t bi = 0;                    /* 整段写回时的 block 循环变量 */
 	char result;
 	u8   buf[32] = { 0 };
 	u8 verify_data[16] = { 0 }; // 用于写后校验
@@ -1128,16 +1131,38 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 	}
 
 	if (i >= 12) {
-		// 没找到对应数据，直接返回失败
+		/* 12 个节点（block0~2）全部占满。
+		 *
+		 * oldGunma != 0：说明卡上的滚码与设备侧已知的都不匹配，
+		 *                这是复制卡的判据，直接上报复制卡，不做淘汰。
+		 *
+		 * oldGunma == 0：属于新卡首次登记，空间不足时淘汰最旧的一个 block：
+		 *                block0 丢弃，block1 -> block0，block2 -> block1，
+		 *                腾出的 block2 用于写入本次新滚码。
+		 *                注意可操作的只有 block0~2，block3 不参与读写。
+		 */
 		if (oldGunma != 0) {
 			buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_FUZHI_CARD;
-		} else {
-			buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_SYSTEM_ERROR;
+			buf[1] = newGunma;
+			gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 3);
+			return;
 		}
 
-		buf[1] = newGunma;
-		gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 3);
-		return;
+		/* 淘汰最旧 block：block0 丢弃，后两块整体前移一位 */
+		memmove(&gIcSectorBuf.block[0], &gIcSectorBuf.block[1],
+			2 * sizeof(IC_BLOCK_TYPE));
+		/* 腾出的 block2 先清零，再写入本次新数据（新数据落在 block2 首节点） */
+		memset(&gIcSectorBuf.block[2], 0, sizeof(IC_BLOCK_TYPE));
+		pNode = (IC_NODE_TYPE*)&gIcSectorBuf.block[2];
+		pNode->gunma_device_id = gGunmaSetting.gunmaDeviceId;
+		pNode->gunma           = newGunma;
+		pNode->gunma_old       = oldGunma;   /* 此时为 0 */
+		DEBUG("sector full: drop block0, shift, write block2 devid=%d gunma=%d",
+			gGunmaSetting.gunmaDeviceId, newGunma);
+
+		/* 指向腾出的 block2：blockIndex = i/4 = 2 */
+		i = 8;                    /* 使 blockIndex = 8/4 = 2，即腾出的 block2 */
+		needWriteAllBlocks = 1;   /* 前移影响了 block0/1，需整段写回 */
 	}
 
 	blockIndex = i / 4; // 计算需要写入数据的块地址偏移
@@ -1210,7 +1235,23 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 						int write_ok_but_mismatch = 0;
 						while (write_retry--) {
 							Wdt_Feed();
-							result = PcdWrite(addr, (u8*)(&gIcSectorBuf.block[blockIndex]));
+							/* 写入本 block；若刚发生扇区满淘汰，则 block0~2 内容均已变化，
+							 * 需要把整段（3 个 block）写回，否则卡片上的顺序与内存不一致。 */
+							if (needWriteAllBlocks) {
+								sectorBase = addr - blockIndex;   /* 还原扇区基址（块地址） */
+								result = MI_OK;
+								for (bi = 0; bi < 3; bi++) {
+									result = PcdWrite(sectorBase + bi,
+										(u8*)(&gIcSectorBuf.block[bi]));
+									Wdt_Feed();
+									if (result != MI_OK) {
+										DEBUG("shift write fail blk=%d", bi);
+										break;
+									}
+								}
+							} else {
+								result = PcdWrite(addr, (u8*)(&gIcSectorBuf.block[blockIndex]));
+							}
 
 							if (result == MI_OK) {
 								// --- 原子性校验：写完立刻读回来比对 ---
