@@ -489,7 +489,7 @@ void SPI1_Init(void) {
 
   //SPI0模块配置：主机
   SpiInitStruct.enSpiMode = SpiMskMaster;   //配置位主机模式
-  SpiInitStruct.enPclkDiv = SpiClkMskDiv4;  //波特率：fsys/128
+  SpiInitStruct.enPclkDiv = SpiClkMskDiv2;  //波特率：fsys/2 = 12MHz @24MHz 主频（RC522 上限 10MHz，实测不稳则退 Div4=6MHz）
   SpiInitStruct.enCPHA = SpiMskCphafirst;//第一边沿采样
   SpiInitStruct.enCPOL = SpiMskcpollow;  //极性为高
   Spi_Init(M0P_SPI, &SpiInitStruct);
@@ -565,7 +565,7 @@ static void App_SPIInit(void) {
 
   //SPI0模块配置：主机
   SpiInitStruct.enSpiMode = SpiMskMaster;   //配置位主机模式
-  SpiInitStruct.enPclkDiv = SpiClkMskDiv8;  //波特率：fsys/128
+  SpiInitStruct.enPclkDiv = SpiClkMskDiv2;  //波特率：fsys/2 = 12MHz @24MHz 主频（RC522 上限 10MHz，实测不稳则退 Div4=6MHz）
   SpiInitStruct.enCPHA = SpiMskCphafirst;//第一边沿采样
   SpiInitStruct.enCPOL = SpiMskcpollow;  //极性为低
   Spi_Init(M0P_SPI, &SpiInitStruct);

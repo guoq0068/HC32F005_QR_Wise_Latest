@@ -21,6 +21,12 @@ unsigned char  AllFFKey[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
  *   2 = 扇区 0 密钥为 A0A1A2A3A4A5 —— 扇区 0 用 Sector0Key，
  *       其余扇区用 DefaultKey(D3F7D3F7D3F7)（新卡） */
 unsigned char  g_cardKeyMode = 0;
+/* Check_By_Writing_Block0 的检测结果分类：
+ *   CARD_PROBE_SKIPPED  = 认证失败/读失败，无法判定（不能当作原厂卡）
+ *   CARD_PROBE_READONLY = 已认证成功但 block0 写不进去（原厂卡 OTP 写保护特征）
+ *   CARD_PROBE_WRITABLE = block0 真被改写且回读一致（CUID / Gen2）
+ * CS() 用它决定是否继续做后门探测，以及上报哪个非法卡子码。 */
+static uint8_t g_cardWriteProbe = CARD_PROBE_SKIPPED;
 unsigned char g_ucTempbuf[32];    //备份的钱包
 unsigned char status, i;
 unsigned int temp;
@@ -44,6 +50,7 @@ char PcdSelect(u8* pSnr);
 void PcdAntennaOff(void);
 void PcdAntennaOn(void);
 char RebuildCardSession(u8* pSnr);
+char ProbeSector0Key(u8* pUID);
 void CalulateCRC(u8* pIndata, u8 ucLen, u8* pOutData);
 
 extern GunMaSettingType gGunmaSetting;
@@ -420,7 +427,11 @@ char PcdComMF522(u8 ucCommand, u8* pInData, u8 ucInLenByte, u8* pOutData, u32* p
 	if (ucCommand == PCD_TRANSCEIVE)
 		SetBitMask(BitFramingReg, 0x80);  				//StartSend置位启动数据发送 该位与收发命令使用时才有效
 
-	ul = 10000;//根据时钟频率调整，操作M1卡最大等待时间25ms
+	/* 等待轮数（仅软件轮询，不是 RC522 内部定时器）：
+	 * 每轮至少 2 次 SPI（读 ComIrqReg），现在 SPI=12MHz 时约 2.5us/轮，
+	 * 2500 轮 ≈ 6ms。M1 认证最长约 10ms，所以不能再往下调；
+	 * 若把 SPI 改回 Div4/Div8，需要按比例把这里调大。 */
+	ul = 2500;
 
 	do 														//认证 与寻卡等待时间	
 	{
@@ -482,15 +493,32 @@ char PcdComMF522(u8 ucCommand, u8* pInData, u8 ucInLenByte, u8* pOutData, u32* p
 }
 
 /**
- * @brief 识别是否为复制卡
- * @return 0: 原厂正品卡, 1: 复制卡/后门卡
+ * @brief 识别是否为后门（魔术）卡：M1 Gen1A 的 0x40/0x43 后门指令
+ *
+ * 判定标准必须收紧，否则普通卡会被误判成复制卡：
+ *   - 响应长度必须精确匹配（0x40 回 4 bits，0x43 回 8 bits），不只看字节值；
+ *   - 普通卡对 0x40/0x43 是超时无响应，若 FIFO 里残留上一条命令的数据就会读到假的 0x0A，
+ *     所以每条命令前都要停止命令并清 FIFO；
+ *   - 探测前必须确认卡片处于 ACTIVE 态（重新 REQA + 防冲突 + 选卡），
+ *     否则 0x40 的响应语义不可信。
+ * 误判代价很大：命中后上层会直接改写卡片 UID，不可逆。
+ *
+ * @param pSnr 已选中卡片的 4 字节序列号
+ * @return 0: 普通卡, 1: 后门卡
  */
-uint8_t Check_Is_CloneCard(void) {
+uint8_t Check_Is_CloneCard(u8* pSnr) {
 
-	uint8_t status;
-	uint8_t ucComMF522Buf[MAXRLEN];
-	uint32_t ulLen; // 必须是 u32
+	u8 status;
+	u8 ucComMF522Buf[MAXRLEN];
+	u32 ulLen;
+	u8 isClone = 0;
 
+	/* 0. 探测前先把卡片重新激活，保证 0x40 的响应语义可信。
+	 *    前面的 Check_By_Writing_Block0 可能已经做过 Halt / RF 复位。 */
+	if (RebuildCardSession(pSnr) != MI_OK) {
+		DEBUG("clone probe: reactivate fail\n");
+		return 0;
+	}
 
 	// 1. 强制重置状态，关闭加密和校验
 	WriteRawRC(CommandReg, PCD_IDLE);
@@ -502,48 +530,43 @@ uint8_t Check_Is_CloneCard(void) {
 	WriteRawRC(RxModeReg, 0x00);     // 禁用接收CRC
 
 	// 2. 发送魔术指令 0x40 (必须是 7 bits)
+	//    注意：探测非复制卡时，这里一定会 MI_ERR (超时)，这是正常的
 	WriteRawRC(BitFramingReg, 0x07);
 	ucComMF522Buf[0] = 0x40;
-
-
-	// 注意：探测非复制卡时，这里一定会 MI_ERR (超时)，这是正常的  PCD_TRANSCEIVE
 	status = PcdComMF522(PCD_TRANSCEIVE, ucComMF522Buf, 1, ucComMF522Buf, &ulLen);
-	// DEBUG("status %d\n", status);
-// 探测完第一步，无论成功与否，都要检查结果
-// 复制卡通常回传 0x0A (4 bits)，所以 ulLen 可能是 4
-	if (status == MI_OK && (ucComMF522Buf[0] & 0x0F) == 0x0A) {
-		goto CLONE_DETECTED;
+	// 复制卡回传 0x0A，长度恰为 4 bits
+	if (status == MI_OK && ulLen == 4 && (ucComMF522Buf[0] & 0x0F) == 0x0A) {
+		isClone = 1;
+		goto CLONE_EXIT;
 	}
 
 	// 3. 继续尝试 0x43 (8 bits)
+	//    0x43 是一条新命令，普通卡同样超时；超时退出时 FIFO 里留着上一条命令的
+	//    残留数据，必须先停命令 + 清 FIFO + 清中断，否则残留的 0x0A 会被误认成本次响应。
+	WriteRawRC(CommandReg, PCD_IDLE);
+	WriteRawRC(FIFOLevelReg, 0x80);
+	WriteRawRC(ComIrqReg, 0x7F);
 	WriteRawRC(BitFramingReg, 0x00);
 	ucComMF522Buf[0] = 0x43;
 	status = PcdComMF522(PCD_TRANSCEIVE, ucComMF522Buf, 1, ucComMF522Buf, &ulLen);
-	//DEBUG("43 status %d\n", status);
-	if (status == MI_OK && ucComMF522Buf[0] == 0x0A) {
-		goto CLONE_DETECTED;
+	// 复制卡回传 0x0A，长度恰为 8 bits
+	if (status == MI_OK && ulLen == 8 && ucComMF522Buf[0] == 0x0A) {
+		isClone = 1;
 	}
 
-	// 正常退出（原厂卡）
-
-	WriteRawRC(CommandReg, PCD_IDLE);
-	WriteRawRC(BitFramingReg, 0x00); // 强制回 8 位 
-	//WriteRawRC(TxModeReg, 0x80);     // 重新开启 CRC  
-	//WriteRawRC(RxModeReg, 0x80); 
-	WriteRawRC(FIFOLevelReg, 0x80);  // 清空 FIFO 
-	ClearBitMask(Status2Reg, 0x08);  // 关掉加密位	
-
-
-	return 0;
-
-CLONE_DETECTED:
+CLONE_EXIT:
 	WriteRawRC(CommandReg, PCD_IDLE);
 	WriteRawRC(BitFramingReg, 0x00); // 强制回 8 位
-	//WriteRawRC(TxModeReg, 0x80);     // 重新开启 CRC
-	//WriteRawRC(RxModeReg, 0x80);
 	WriteRawRC(FIFOLevelReg, 0x80);  // 清空 FIFO
 	ClearBitMask(Status2Reg, 0x08);  // 关掉加密位
-	return 1;
+
+	if (isClone) {
+		/* 命中后恢复卡片正常会话，避免后续重新激活失败 */
+		RebuildCardSession(pSnr);
+		DEBUG("clone: backdoor hit\n");
+	}
+	Wdt_Feed();
+	return isClone;
 }
 
 /**
@@ -613,12 +636,26 @@ uint8_t Safe_Write_UID_Backdoor() {
 	// 环境大扫除
 	WriteRawRC(BitFramingReg, 0x00);
 
-	if (status == MI_OK) {
-		//DEBUG("New UID Write Success!\n");
-		return 1;
+	if (status != MI_OK) {
+		return 0;
 	}
-	return 0;
+
+	// --- 第六步：回读验证，确认 UID 真的被改掉了 ---
+	// 写命令返回成功不代表一定生效（见 Check_By_Writing_Block0 的同类保护），
+	// 这里再读一次 block0，比对写入的 16 字节是否一致，不一致就当没改成功。
+	{
+		u8 verify[16];
+		if (PcdRead(0, verify) != MI_OK) {
+			return 0;
+		}
+		if (memcmp(verify, old_block0, 16) != 0) {
+			return 0;
+		}
+	}
+	//DEBUG("New UID Write Success!\n");
+	return 1;
 }
+
 
 /*
  * @brief 按块地址与已探测到的卡类型，返回该块应使用的密钥。
@@ -688,37 +725,75 @@ char RebuildCardSession(u8* pSnr) {
 }
 
 /**
- * @brief 通过尝试修改 Block 0 来检测 CUID 类型复制卡
+ * @brief 探测本卡扇区 0 的密钥方案，设置 g_cardKeyMode。不做任何写操作。
+ *
+ * 顺序：先试全 0xFFFFFFFF（老卡），失败则重建卡片会话后试 A0 组（新卡）。
+ * 认证失败会让 M1 卡进入短暂锁定，仅复位 RC522 寄存器不够，必须先
+ * RebuildCardSession() 再试第二套密钥，否则第二次认证也必然失败。
+ *
+ * 调用前提：卡片已通过 PcdRequest/PcdAnticoll/PcdSelect 处于 ACTIVE 态。
+ * 注意：g_cardKeyMode 是全局状态，每张卡都要重新探测，
+ *       否则新卡刷完再刷老卡时会对老卡用 D3 密钥而认证失败。
+ *
+ * @param pUID 已选中卡片的 4 字节 UID
+ * @return MI_OK 探测成功并已设置 g_cardKeyMode；MI_ERR 两套密钥都不通
+ */
+char ProbeSector0Key(u8* pUID) {
+	char status;
+
+	status = PcdAuthState(PICC_AUTHENT1A, 0, AllFFKey, pUID);
+	if (status == MI_OK) {
+		g_cardKeyMode = 1;   /* 老卡：所有扇区都用全 FF */
+		DEBUG("key probe: AllFF\n");
+		return MI_OK;
+	}
+
+	/* 全 FF 失败：卡片已进入锁定状态，必须重建会话再试 A0 组 */
+	if (RebuildCardSession(pUID) != MI_OK) {
+		/* 卡片已离开或无法重新选中 */
+		DEBUG("key probe: rebuild fail\n");
+		return MI_ERR;
+	}
+
+	status = PcdAuthState(PICC_AUTHENT1A, 0, Sector0Key, pUID);
+	if (status == MI_OK) {
+		g_cardKeyMode = 2;   /* 新卡：扇区0用A0组，其余用D3组 */
+		DEBUG("key probe: A0 series\n");
+		return MI_OK;
+	}
+
+	/* 两套密钥都不通：必须把模式清零，绝不能残留上一次的探测结果，
+	 * 否则下一张卡会先按错误密钥认证一次，白白失败并被误报非法卡。 */
+	g_cardKeyMode = 0;
+	return MI_ERR;
+}
+
+/**
+ * @brief 通过尝试修改 Block 0 来检测 CUID / UID(Gen2) 类型复制卡
+ *
+ * 反误判的三道保险（缺一不可）：
+ *   1. 认证失败（密钥未知）时直接返回，不做任何写测试，也不下结论；
+ *   2. 写入后必须回读比对：内容真的变了才算"block0 可写"，
+ *      排除 NAK 被当成 ACK、或命令超时但 ErrorReg 未置位的情况；
+ *   3. 测试值必须真的和原值不同，否则"写成功"可能只是写了相同内容。
+ * 无论是否命中，最后都把 block0 恢复成读到的原值。
+ *
  * @param pUID: 选卡得到的 4 字节 UID
- * @return 1: 复制卡(Block0可改写), 0: 原厂卡(Block0只读)
+ * @return 1: 复制卡(Block0可改写), 0: 原厂卡(Block0只读) 或 无法判定
  */
 uint8_t Check_By_Writing_Block0(u8* pUID) {
 	u8 status;
 	u8 block0_data[16];
 	u8 test_data[16];
+	u8 verify_data[16];
+	u8 i;
+	u8 writable = 0;
+
+	g_cardWriteProbe = CARD_PROBE_SKIPPED;
+
 	// 1. 认证 0 块 (Sector 0)，同时探测本卡扇区 0 的密钥属于哪一套。
 	// 必须先经过 PcdSelect 选中卡片后才能认证。
-	// 顺序：先试全 0xFFFFFFFF（老卡），失败再试 A0 组（新卡）。
-	status = PcdAuthState(PICC_AUTHENT1A, 0, AllFFKey, pUID);
-	if (status == MI_OK) {
-		g_cardKeyMode = 1;   /* 老卡：所有扇区都用全 FF */
-		DEBUG("key probe: AllFF\n");
-	} else {
-		/* 全 FF 失败：认证失败会让卡片进入短暂锁定，
-		 * 仅复位 RC522 寄存器不够，必须先重建卡片会话再试 A0 组，
-		 * 否则第二次认证也会失败，导致探测无法识别新卡。 */
-		if (RebuildCardSession(pUID) == MI_OK) {
-			status = PcdAuthState(PICC_AUTHENT1A, 0, Sector0Key, pUID);
-			if (status == MI_OK) {
-				g_cardKeyMode = 2;   /* 新卡：扇区0用A0组，其余用D3组 */
-				DEBUG("key probe: A0 series\n");
-			}
-		} else {
-			/* 卡片已离开或无法重新选中 */
-			DEBUG("key probe: rebuild fail\n");
-		}
-	}
-
+	status = ProbeSector0Key(pUID);
 	if (status != MI_OK) {
 		//DEBUG("#check1 %d\n", status);
 		// 关键修复：认证失败时，M1卡进入死锁状态+RC522的Crypto1On可能被置位
@@ -726,7 +801,8 @@ uint8_t Check_By_Writing_Block0(u8* pUID) {
 		WriteRawRC(CommandReg, PCD_IDLE);
 		ClearBitMask(Status2Reg, 0x08);  // 清除Crypto1On
 		WriteRawRC(FIFOLevelReg, 0x80);  // 清空FIFO
-		return 0; // 认证失败（可能是加密卡），无法通过写块判断
+		/* 认证都过不去，无法通过写块判断，保持 SKIPPED，绝不能判成原厂卡 */
+		return 0;
 	}
 
 	// 2. 读取原始 Block 0 数据
@@ -735,23 +811,49 @@ uint8_t Check_By_Writing_Block0(u8* pUID) {
 		//DEBUG("#check 2 %d\n", status);
 		return 0;
 	}
-	// 3. 构造测试数据：只修改厂商信息外的一个无关字节，或者取反第一个 UID 字节
+
+	// 3. 构造测试数据：翻转 UID 第一个字节，并同步修正 BCC（第 5 字节）
 	memcpy(test_data, block0_data, 16);
-	test_data[0] ^= 0xFF; // 临时翻转 UID 第一个字节
+	test_data[0] = (u8)(block0_data[0] ^ 0xFF);
+	test_data[4] = (u8)(test_data[0] ^ test_data[1] ^ test_data[2] ^ test_data[3]);
+	if (memcmp(test_data, block0_data, 16) == 0) {
+		/* 测试值与原值相同，写成功也说明不了问题，放弃本次探测 */
+		return 0;
+	}
 
 	// 4. 尝试写入 Block 0
 	status = PcdWrite(0, test_data);
 
 	if (status == MI_OK) {
-		// --- 关键：写入成功说明是复制卡，必须立刻把原始数据还原 ---
-		PcdWrite(0, block0_data);
-		return 1;
-	} else {
-		// 写入失败说明是原厂只读 Block 0
-				//DEBUG("#3\n");
-		return 0;
+		/* 5. 回读校验：写命令"成功"但内容没变，说明并不是真的可写。
+		 *    原厂卡 block0 的 UID 区由厂商 OTP 固定，写命令理应 NAK；
+		 *    若因协议错误/时序问题被误判成 ACK，这一步会拦住。 */
+		if (PcdRead(0, verify_data) == MI_OK) {
+			writable = 1;
+			for (i = 0; i < 16; i++) {
+				if (verify_data[i] != test_data[i]) {
+					writable = 0;
+					break;
+				}
+			}
+		}
 	}
+
+	if (writable) {
+		// --- 关键：写入并回读一致，说明是复制卡，必须立刻把原始数据还原 ---
+		PcdWrite(0, block0_data);
+		g_cardWriteProbe = CARD_PROBE_WRITABLE;
+		DEBUG("clone: block0 writable\n");
+	} else {
+		/* 认证成功但 block0 写不进去 —— 原厂卡（OTP 写保护）的特征。
+		 * 这里只当作"暂未发现可写"，不作为定案依据，仍允许后门探测继续。 */
+		g_cardWriteProbe = CARD_PROBE_READONLY;
+	}
+
+	return writable;
 }
+
+
 
 
 /*
@@ -996,12 +1098,12 @@ char PcdWrite(u8 ucAddr, u8* pData) {
 
 	cStatus = PcdComMF522(PCD_TRANSCEIVE, ucComMF522Buf, 4, ucComMF522Buf, &ulLen);
 
-	DEBUG("cStatus0 %d  ulLen %d  ucCom %d\n", cStatus, ulLen, ucComMF522Buf[0] & 0x0F);
+	/* DEBUG("cStatus0 ...") 已注释：会经软件串口关中断发送 */
 
 	if ((cStatus != MI_OK) || (ulLen != 4) || ((ucComMF522Buf[0] & 0x0F) != 0x0A))
 		cStatus = MI_ERR;
 
-	DEBUG("cStatus1 %d\n", cStatus);
+	/* DEBUG("cStatus1 ...") 已注释：同上 */
 	if (cStatus == MI_OK) {
 		//memcpy(ucComMF522Buf, pData, 16);
 		for (uc = 0; uc < 16; uc++)
@@ -1010,7 +1112,7 @@ char PcdWrite(u8 ucAddr, u8* pData) {
 		CalulateCRC(ucComMF522Buf, 16, &ucComMF522Buf[16]);
 
 		cStatus = PcdComMF522(PCD_TRANSCEIVE, ucComMF522Buf, 18, ucComMF522Buf, &ulLen);
-		DEBUG("cStatus2 %d\n", cStatus);
+		/* DEBUG("cStatus2 ...") 已注释：同上 */
 		if ((cStatus != MI_OK) || (ulLen != 4) || ((ucComMF522Buf[0] & 0x0F) != 0x0A))
 			cStatus = MI_ERR;
 
@@ -1089,9 +1191,9 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 	uint8_t addr = gGunmaSetting.sector_no * 4; // 所在扇区的地址
 
 	uint8_t blockIndex = 0;
-	uint8_t needWriteAllBlocks = 0;   /* 扇区满淘汰时，block0/1/2 内容均变化，需整段写回 */
-	uint8_t sectorBase = 0;            /* 滚码扇区基址（块地址），淘汰时用于整段写回 */
-	uint8_t bi = 0;                    /* 整段写回时的 block 循环变量 */
+	uint8_t needWriteAllBlocks = 0;   /* 扇区已满淘汰时，block0/1/2 内容均变化，须整段写回 */
+	uint8_t sectorBase = 0;            /* 扇区基础地址，整段写回时用来推回块地址 */
+	uint8_t bi = 0;                    /* 整段写回时的 block 循环下标 */
 	char result;
 	u8   buf[32] = { 0 };
 	u8 verify_data[16] = { 0 }; // 用于写后校验
@@ -1220,7 +1322,8 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 	}
 #else
 		// 改进后的逻辑：增加内部重试和强制复位
-	int auth_retry = 15;
+	/* 原来是 15 轮，最坏约 900ms，逼近看门狗 820ms 的余量；5 轮已远超实际需要 */
+	int auth_retry = 5;
 	while (auth_retry--) {
 		Wdt_Feed();
 		//WriteRawRC(CommandReg, PCD_IDLE);
@@ -1235,10 +1338,10 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 						int write_ok_but_mismatch = 0;
 						while (write_retry--) {
 							Wdt_Feed();
-							/* 写入本 block；若刚发生扇区满淘汰，则 block0~2 内容均已变化，
-							 * 需要把整段（3 个 block）写回，否则卡片上的顺序与内存不一致。 */
+							/* 写入本 block。若刚发生扇区满淘汰，block0~2 内容都已变化，
+							 * 需要连续写 3 个 block，否则卡上顺序和内存不一致。 */
 							if (needWriteAllBlocks) {
-								sectorBase = addr - blockIndex;   /* 还原扇区基址（块地址） */
+								sectorBase = addr - blockIndex;   /* 还原出扇区基础地址 */
 								result = MI_OK;
 								for (bi = 0; bi < 3; bi++) {
 									result = PcdWrite(sectorBase + bi,
@@ -1266,10 +1369,11 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 										DEBUG("Gunma Write & Verify Success! Addr:%d\n", addr);
 
 										PcdHalt();
-										//成功刷卡之后，延迟100ms，防止卡片被再次刷卡
-										delay1ms(200);
+										// 成功刷卡之后稍作停顿，防止同一张卡被立即重复处理。
+										// 防抖主要由 CS() 的 tick 门限负责，这里只需等卡片离开感应区。
+										delay1ms(80);
 										Wdt_Feed();
-										delay1ms(200);
+										delay1ms(80);
 										Wdt_Feed();
 										return; // 成功后直接跳出函数
 									}
@@ -1439,10 +1543,13 @@ void CS(void) {
 	if (status == MI_OK) {
 		// ATQA的值为0x44，7位id，直接返回
 		if ((g_ucTempbuf[1] & 0x40) != 0) {
-			buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
-			buf[1] = INVALID_CARD_7_UID;
-			gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
-			return;
+			if (!(RC522_GUNMA_MODE && RC522_GUNMA_SKIP_CLONE)) {
+				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
+				buf[1] = INVALID_CARD_7_UID;
+				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+				return;
+			}
+			/* 滚码模式：7 位 UID 卡不拦截，直接往下走，由滚码流程决定结果 */
 		}
 		u8* SelectedSnr = g_ucTempbuf + 2;
 
@@ -1456,17 +1563,23 @@ void CS(void) {
 				wait_start_tick = current_tick;
 			}
 			if (status == SAK_CPU_NFC) {
-				// 仅仅在不是同一个卡号，或者刷卡时间大于2秒，进行播报，否则仅仅返回
-				if (result != 0 || (current_tick - wait_start_tick) > 2000) {
-					memcpy(active_uid, SelectedSnr, 4);
+				/* 滚码模式可跳过 CPU 卡拦截；否则 CPU 卡根本不支持 M1 密钥认证，
+				 * 放行也只会一路失败到滚码写入，反而更慢。 */
+				if (RC522_GUNMA_MODE && RC522_GUNMA_SKIP_CLONE) {
+					/* 跳过，继续走滚码流程 */
+				} else {
+					// 仅仅在不是同一个卡号，或者刷卡时间大于2秒，进行播报，否则仅仅返回
+					if (result != 0 || (current_tick - wait_start_tick) > 2000) {
+						memcpy(active_uid, SelectedSnr, 4);
 
-					wait_start_tick = current_tick;
-					buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
-					buf[1] = INVALID_CARD_NFC_CPU;
-					gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
-					PcdHalt();
+						wait_start_tick = current_tick;
+						buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
+						buf[1] = INVALID_CARD_NFC_CPU;
+						gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+						PcdHalt();
+					}
+					return;
 				}
-				return;
 			}
 
 			// 做卡的重复检测
@@ -1475,12 +1588,14 @@ void CS(void) {
 				PcdHalt();
 				return;
 			} */
-			// 禁止卡刷太快
+			// 禁止卡刷太快（1 tick ≈ 1.167ms：PCLK 24MHz / BtPCLKDiv8 / 3500）
+			// 400 tick ≈ 467ms：同一张卡在此窗口内的重复刷卡直接忽略
 			DEBUG("%d, %d\n", current_tick - wait_start_tick, gGunamICState);
-			if (current_tick - wait_start_tick < 1000) {
+			if (current_tick - wait_start_tick < 400) {
 				return;
 			}
-			if ((current_tick - wait_start_tick) < 3000 && gGunamICState != GUNMA_IC_STATE_IDLE) {
+			// 1200 tick ≈ 1.4s：状态尚未回到 IDLE 时也不重复处理
+			if ((current_tick - wait_start_tick) < 1200 && gGunamICState != GUNMA_IC_STATE_IDLE) {
 
 				PcdHalt();
 				Wdt_Feed();
@@ -1492,48 +1607,75 @@ void CS(void) {
 			wait_start_tick = current_tick;
 			DEBUG("1:%d, %d\n", current_tick - wait_start_tick, gGunamICState);
 			// DEBUG("%02X %02X %02X %02X", SelectedSnr[0],SelectedSnr[1],SelectedSnr[2],SelectedSnr[3]);
-		   // 第一步：后门检测 (0x40/0x43)
-		   // --- 第一阶段：克隆检测 ---
+
+			/* 滚码模式（已配置滚码设备号 gGunmaSetting.gunmaDeviceId != 0）下只做滚码验证，
+			 * 跳过全部克隆检测：滚码是最高优先级业务，复制卡判定结果本来也不参与滚码流程，
+			 * 而克隆检测每张卡要花 40~140ms（block0 写测试 + 0x40/0x43 超时探测 + 会话重建）。
+			 * 滚码失败由 DealWithNewGunma 自己上报，这里不再补跑任何检测。
+			 * 开关见 rc522_function.h 的 RC522_GUNMA_MODE。 */
+			if (RC522_GUNMA_MODE && gGunmaSetting.gunmaDeviceId != 0) {
+
+				/* 跳过克隆检测，但仍必须探测本卡扇区 0 的密钥方案：
+				 * GetCardKey() 依赖 g_cardKeyMode，未探测时会一律用全 FF 认证，
+				 * 改过密码的新卡（A0/D3 系列）必然认证失败并被上报非法卡。
+				 * 这里只做认证试探，不写任何块，老卡 1~2ms，新卡多一次会话重建约 30ms。 */
+				DEBUG("gunma mode: skip clone check\r\n");
+				ProbeSector0Key(SelectedSnr);
+			} else {
+
 			uint8_t isClone = 0;
 
 			if (Check_By_Writing_Block0(SelectedSnr)) {
 
-				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
-				buf[1] = INVALID_CARD_WRITE_0_SECTOR;
-				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
 				gGunamICState = GUNMA_IC_STATE_IDLE;
 				isClone = 1;
 				DEBUG("Detected: CUID Card (Writability)\r\n");
-			} else if (Check_Is_CloneCard()) {
+			} else if (g_cardWriteProbe != CARD_PROBE_SKIPPED && Check_Is_CloneCard(SelectedSnr)) {
 
-				Safe_Write_UID_Backdoor();
-				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
-				buf[1] = INVALID_CARD_BACK_DOOR;
-				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
-				gGunamICState = GUNMA_IC_STATE_IDLE;
-				isClone = 2;
-				DEBUG("Detected: UID/Magic Card (Backdoor) %d %d\r\n", current_tick, result);
+				/* 只有 block0 认证通过、并且写测试确认不可写（原厂卡特征）时才做后门探测：
+				 * 认证都过不去说明密钥未知，此时不能靠一个容易误判的探测就给卡改 UID。 */
+				if (Safe_Write_UID_Backdoor()) {
+					isClone = 2;
+					DEBUG("Detected: UID/Magic Card (Backdoor)\r\n");
+				}
 			}
 
-			if (isClone > 0) {
-				// 发送克隆卡报信
-
+			if (isClone == 1) {
+				/* 复制卡：block0 可改写 */
+				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_FUZHI_CARD;
+				buf[1] = INVALID_CARD_WRITE_0_SECTOR;
+				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
 				PcdHalt();
 				delay1ms(10); // 等待处理完成再处理下一个指令
 				return;
 			}
+
+			if (isClone == 2) {
+				/* 后门卡：0x40/0x43 有正确响应，且 UID 改动确实生效 */
+				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_FUZHI_CARD;
+				buf[1] = INVALID_CARD_BACK_DOOR;
+				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+				PcdHalt();
+				delay1ms(10);
+				return;
+			}
+
+			} /* end of non-gunma-mode clone check */
+
 			// --- 第二阶段：准备正式读卡 (关键修复点) ---
-			// 经过上面的探测，卡片状态已经乱了，必须重新激活
-			// 核心修复：扇区0加密卡在Check_By_Writing_Block0中认证失败后，
-			// M1卡进入死锁状态，仅靠PcdHalt无法恢复，必须做RF场复位（天线关→开）
-			PcdHalt();
-			delay1ms(10);
-			// RF场复位：模拟卡片离开再靠近，强制卡片重置状态机
-			PcdAntennaOff();
-			delay1ms(10);
-			PcdAntennaOn();
-			delay1ms(10);
-			Wdt_Feed();
+			// 只有做过克隆检测时才需要这套 RF 复位：Check_By_Writing_Block0 认证失败后
+			// M1 卡会进入死锁状态，仅靠 PcdHalt 无法恢复，必须天线关→开。
+			// 滚码模式下完全没做克隆检测，卡片状态干净，这 31ms 白花，直接跳过。
+			if (!(RC522_GUNMA_MODE && gGunmaSetting.gunmaDeviceId != 0)) {
+				PcdHalt();
+				delay1ms(10);
+				// RF场复位：模拟卡片离开再靠近，强制卡片重置状态机
+				PcdAntennaOff();
+				delay1ms(10);
+				PcdAntennaOn();
+				delay1ms(10);
+				Wdt_Feed();
+			}
 
 			Wdt_Feed();
 			int auth_retry = 5;

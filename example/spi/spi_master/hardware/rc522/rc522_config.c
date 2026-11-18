@@ -1,4 +1,6 @@
 #include "rc522_config.h"
+#include <stdint.h>
+#include "wdt.h"
 
 static void             RC522_SPI_Config             ( void );
 
@@ -10,7 +12,18 @@ void RC522_Init ( void )
 	
 	SPI1_Init();
 	
-	while(1 == Gpio_GetInputIO(EVB_SPI_CS_PORT,EVB_SPI_CS_PIN));//等待片选信号生效
+	/* 等待片选信号生效。原代码是没有超时的死循环：RC522 虚焊 / CS 引脚悬空时
+	 * 会永久卡在这里，只能靠看门狗 820ms 复位重启（表现为反复重启、完全无反应）。
+	 * 这里加计数上限并喂狗，超时后继续往下走（后续 SPI 读写自然会失败并上报）。 */
+	{
+		uint32_t csWait = 100000;
+		while (1 == Gpio_GetInputIO(EVB_SPI_CS_PORT, EVB_SPI_CS_PIN)) {
+			if (--csWait == 0) {
+				break;
+			}
+			Wdt_Feed();
+		}
+	}
 	
 	macRC522_Reset_Disable();
 	
