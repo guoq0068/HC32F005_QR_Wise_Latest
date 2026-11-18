@@ -51,6 +51,7 @@ void PcdAntennaOff(void);
 void PcdAntennaOn(void);
 char RebuildCardSession(u8* pSnr);
 char ProbeSector0Key(u8* pUID);
+void Rc522SelfRecover(void);
 void CalulateCRC(u8* pIndata, u8 ucLen, u8* pOutData);
 
 extern GunMaSettingType gGunmaSetting;
@@ -428,10 +429,16 @@ char PcdComMF522(u8 ucCommand, u8* pInData, u8 ucInLenByte, u8* pOutData, u32* p
 		SetBitMask(BitFramingReg, 0x80);  				//StartSend置位启动数据发送 该位与收发命令使用时才有效
 
 	/* 等待轮数（仅软件轮询，不是 RC522 内部定时器）：
-	 * 每轮至少 2 次 SPI（读 ComIrqReg），现在 SPI=12MHz 时约 2.5us/轮，
-	 * 2500 轮 ≈ 6ms。M1 认证最长约 10ms，所以不能再往下调；
-	 * 若把 SPI 改回 Div4/Div8，需要按比例把这里调大。 */
-	ul = 2500;
+	 * 每轮至少 2 次 SPI（读 ComIrqReg），SPI=12MHz 时约 2.5us/轮。
+	 * 寻卡（单字节 TRANSCEIVE，如 REQA 0x52）在静电扰动、卡片刚入场时
+	 * 响应会变慢，单独放宽到 4000 轮（约 10ms）；其余保持 2500 轮（约 6ms），
+	 * 因为 M1 认证最长约 10ms，再小会偶发失败。
+	 * 若把 SPI 改回 Div4/Div8，需要按比例把这两个值调大。 */
+	if ((ucCommand == PCD_TRANSCEIVE) && (ucInLenByte == 1)) {
+		ul = 4000;      /* 寻卡：留足抗扰余量 */
+	} else {
+		ul = 2500;      /* 认证 / 读写块 / 防冲撞 / 选卡 */
+	}
 
 	do 														//认证 与寻卡等待时间	
 	{
@@ -722,6 +729,34 @@ char RebuildCardSession(u8* pSnr) {
 	}
 
 	return MI_OK;
+}
+
+/**
+ * @brief RC522 自恢复：重开天线并重写关键配置寄存器。
+ *
+ * 现场的静电（ESD）尖峰会通过天线或 SPI 线耦合进 RC522，把配置寄存器打乱：
+ *   - TxControlReg 的 Tx1RFEn/Tx2RFEn(0x03) 被清掉 -> 天线完全不发射，永远寻不到卡
+ *   - ModeReg / RFCfgReg 被改 -> 通信时序、增益异常，寻卡成功率骤降
+ * 这类故障原本必须断电重启才能恢复，这里改为自动检测 + 自动重配。
+ *
+ * 调用代价：约 30ms（两次 10ms 场复位 + 重配寄存器），只在连续寻卡失败时触发。
+ */
+void Rc522SelfRecover(void) {
+	WriteRawRC(CommandReg, PCD_IDLE);
+	ClearBitMask(Status2Reg, 0x08);   /* 关掉 Crypto1 加密位 */
+	WriteRawRC(FIFOLevelReg, 0x80);   /* 清空 FIFO */
+
+	PcdAntennaOff();
+	delay1ms(10);
+	PcdAntennaOn();
+	delay1ms(10);
+	Wdt_Feed();
+
+	/* 重写模式 / 增益 / 定时器 / 天线使能等关键寄存器 */
+	M500PcdConfigISOType('A');
+	Wdt_Feed();
+
+	DEBUG("rc522 self-recover done\r\n");
 }
 
 /**
@@ -1191,9 +1226,9 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 	uint8_t addr = gGunmaSetting.sector_no * 4; // 所在扇区的地址
 
 	uint8_t blockIndex = 0;
-	uint8_t needWriteAllBlocks = 0;   /* 扇区已满淘汰时，block0/1/2 内容均变化，须整段写回 */
-	uint8_t sectorBase = 0;            /* 扇区基础地址，整段写回时用来推回块地址 */
-	uint8_t bi = 0;                    /* 整段写回时的 block 循环下标 */
+	uint8_t needWriteAllBlocks = 0;   /* 扇区满淘汰时，block0/1/2 内容均变化，需整段写回 */
+	uint8_t sectorBase = 0;            /* 滚码扇区基址（块地址），淘汰时用于整段写回 */
+	uint8_t bi = 0;                    /* 整段写回时的 block 循环变量 */
 	char result;
 	u8   buf[32] = { 0 };
 	u8 verify_data[16] = { 0 }; // 用于写后校验
@@ -1338,10 +1373,10 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
 						int write_ok_but_mismatch = 0;
 						while (write_retry--) {
 							Wdt_Feed();
-							/* 写入本 block。若刚发生扇区满淘汰，block0~2 内容都已变化，
-							 * 需要连续写 3 个 block，否则卡上顺序和内存不一致。 */
+							/* 写入本 block；若刚发生扇区满淘汰，则 block0~2 内容均已变化，
+							 * 需要把整段（3 个 block）写回，否则卡片上的顺序与内存不一致。 */
 							if (needWriteAllBlocks) {
-								sectorBase = addr - blockIndex;   /* 还原出扇区基础地址 */
+								sectorBase = addr - blockIndex;   /* 还原扇区基址（块地址） */
 								result = MI_OK;
 								for (bi = 0; bi < 3; bi++) {
 									result = PcdWrite(sectorBase + bi,
@@ -1536,9 +1571,27 @@ void CS(void) {
 	uint8_t buf[64];
 	uint32_t current_tick;
 	int result;
+	/* 抗静电自恢复：曾经成功读过卡之后，如果连续寻卡失败到阈值，
+	 * 说明 RC522 的配置寄存器很可能被 ESD 打乱（天线使能位被清等），
+	 * 自动重开天线并重写配置，避免"必须断电重启才恢复"。 */
+	static uint8_t  s_scanFail   = 0;
+	static uint8_t  s_everScanned = 0;
+#define RC522_SCAN_FAIL_RECOVER_TH  80   /* 80 次 × 约 10ms ≈ 0.8s 无卡 */
+
 	// 1. 暴力复位环境
 
 	status = PcdRequest(PICC_REQALL, g_ucTempbuf);
+
+	if (status == MI_OK) {
+		s_scanFail = 0;
+		s_everScanned = 1;
+	} else {
+		if (s_everScanned && (++s_scanFail >= RC522_SCAN_FAIL_RECOVER_TH)) {
+			s_scanFail = 0;
+			DEBUG("rc522 scan fail x%d, self recover\r\n", RC522_SCAN_FAIL_RECOVER_TH);
+			Rc522SelfRecover();
+		}
+	}
 
 	if (status == MI_OK) {
 		// ATQA的值为0x44，7位id，直接返回
