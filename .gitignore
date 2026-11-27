@@ -13,3 +13,6 @@
 
 # Assembly startup files (needed to build the project)
 !*.s
+
+# 备份 / 草稿目录，不纳入版本库
+example/spi/spi_master/_u8/

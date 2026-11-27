@@ -75,8 +75,8 @@
 #define  BTU_2400_1_5  14950
 #define  BTU_4800  4970
 #define  BTU_4800_1_5  7470
-   // å‡è®¾ç³»ç»Ÿæ—¶é’Ÿ PCLK = 24MHz (è‹¥ä¸º8MHzè¯·é‡æ–°è®¡ç®—)
-   // 9600æ³¢ç‰¹ç‡ï¼š1.0ä½å®½=2500ä¸ªè„‰å†²ï¼Œ1.5ä½å®½=3750ä¸ªè„‰å†²
+   // ¼ÙÉèÏµÍ³Ê±ÖÓ PCLK = 24MHz (ÈôÎª8MHzÇëÖØĞÂ¼ÆËã)
+   // 9600²¨ÌØÂÊ£º1.0Î»¿í=2500¸öÂö³å£¬1.5Î»¿í=3750¸öÂö³å
 #define T0_1_0_BIT    (65536 - BTU_2400) // ç•¥å¾®åŠ å¿«é‡‡æ ·  2430 10000 5000
 #define T0_1_5_BIT    (65536 - BTU_2400_1_5) // 3400 15000  7500
 
@@ -96,14 +96,18 @@ uint8_t CheckFlg = 0;
 uint8_t temp_buf = 0;
 boolean_t has_data = FALSE;
 
-#define RX_BUF_SIZE  64        // ç¼“å†²åŒºå¤§å°
-uint8_t  g_u8RxBuf[RX_BUF_SIZE]; // ç¼“å†²åŒºæ•°ç»„
-volatile uint8_t  g_u8NextW = 0; // å†™æŒ‡é’ˆ
-volatile uint8_t  g_u8NextR = 0; // è¯»æŒ‡é’ˆ
-volatile uint32_t g_u32ResetCount = 0;  // å¤ä½busyçš„è®¡æ•°å™¨
+#define RX_BUF_SIZE  64        // »º³åÇø´óĞ¡
+uint8_t  g_u8RxBuf[RX_BUF_SIZE]; // »º³åÇøÊı×é
+volatile uint8_t  g_u8NextW = 0; // Ğ´Ö¸Õë
+volatile uint8_t  g_u8NextR = 0; // ¶ÁÖ¸Õë
+volatile uint32_t g_u32ResetCount = 0;
+/* Èí´®¿Ú¡°ÕıÔÚ½ÓÊÕ¡±µÄÆğÊ¼ tick¡£Ô­ÊµÏÖ¿¿ g_u32ResetCount ÔÚÖ÷Ñ­»·Àï
+ * Ã¿ÂÖ×Ô¼õ£¬µ« CS() ÓĞ¿¨Ê±»á×èÈûÉÏ°ÙºÁÃë£¬µ¼ÖÂ³¬Ê±±»ÍÏµ½ÊıÃë£»
+ * ¸ÄÎª°´ Get_SysTick() ÅĞ³¬Ê±£¬²»ÊÜ CS() ×èÈûÓ°Ïì¡£ */
+volatile uint32_t g_u32RxBusyTick = 0;  /* Èí´®¿Ú½ÓÊÕÆğÊ¼Ê±¿Ì */
 
 
-volatile uint32_t u32SystemTick = 0; // å…¨å±€æ¯«ç§’è®¡æ•°å™¨
+volatile uint32_t u32SystemTick = 0; // È«¾ÖºÁÃë¼ÆÊıÆ÷
 
 
 __IO uint8_t tx_cnt, rx_cnt;
@@ -140,28 +144,28 @@ static void App_SPIInit(void);
    ******************************************************************************/
 static void App_PortInit(void);
 
-///<App_WdtInit çœ‹é—¨ç‹—å‡½æ•°
+///<App_WdtInit ¿´ÃÅ¹·º¯Êı
 static void App_WdtInit(void) {
-  ///< å¼€å¯WDTå¤–è®¾æ—¶é’Ÿ
+  ///< ¿ªÆôWDTÍâÉèÊ±ÖÓ
   Sysctrl_SetPeripheralGate(SysctrlPeripheralWdt, TRUE);
-  ///< WDT åˆå§‹åŒ–å¹¶ç«‹å³å¯åŠ¨
+  ///< WDT ³õÊ¼»¯²¢Á¢¼´Æô¶¯
   Wdt_Init(WdtResetEn, WdtT820ms);
   Wdt_Start();
 }
 
 
 
-// å°è£…æˆä½ éœ€è¦çš„è·å–å‡½æ•°
+// ·â×°³ÉÄãĞèÒªµÄ»ñÈ¡º¯Êı
 uint32_t Get_SysTick(void) {
   return u32SystemTick;
 }
 
 /**
 ******************************************************************************
-    ** \brief  ä¸»å‡½æ•°
+    ** \brief  Ö÷º¯Êı
     **
-  ** @param  æ— 
-    ** \retval æ— 
+  ** @param  ÎŞ
+    ** \retval ÎŞ
     **
 ******************************************************************************/
 int32_t main(void) {
@@ -173,12 +177,12 @@ int32_t main(void) {
   u8RxFlg = 0;
   ucnt = 0;
 
-  /// æ—¶é’Ÿåˆå§‹åŒ–ï¼Œå¦‚æœä¸åˆå§‹åŒ–ï¼Œé‚£ä¹ˆä¼šå‡ºç°ä¸²å£ä¹±ç çš„é—®é¢˜
+  /// Ê±ÖÓ³õÊ¼»¯£¬Èç¹û²»³õÊ¼»¯£¬ÄÇÃ´»á³öÏÖ´®¿ÚÂÒÂëµÄÎÊÌâ
   App_ClkInit();
-  ///< UART ç«¯å£åˆå§‹åŒ–
+  ///< UART ¶Ë¿Ú³õÊ¼»¯
   //App_PortInit();
 
-  ///< UART åˆå§‹åŒ–
+  ///< UART ³õÊ¼»¯
   //App_UartInit();
 
   Timer0_Init();
@@ -186,7 +190,7 @@ int32_t main(void) {
 
 
 
-  // 2. ç¨å¾®å»¶æ—¶ä¸€ä¸‹ï¼Œç­‰ç”µå¹³ç¨³å®šï¼Œé˜²æ­¢å¤ä½ç¬é—´çš„ä¹±ç 
+  // 2. ÉÔÎ¢ÑÓÊ±Ò»ÏÂ£¬µÈµçÆ½ÎÈ¶¨£¬·ÀÖ¹¸´Î»Ë²¼äµÄÂÒÂë
   /*
   for(volatile int i=0; i<100000; i++);
   delay1ms(1000);
@@ -213,10 +217,10 @@ int32_t main(void) {
   M500PcdConfigISOType('A');//è®¾ç½®å·¥ä½œæ–¹å¼
   App_WdtInit();
 
-  ///< ç¡®ä¿åˆå§‹åŒ–æ­£ç¡®æ‰§è¡Œåæ–¹èƒ½è¿›è¡ŒFLASHç¼–ç¨‹æ“ä½œï¼ŒFLASHåˆå§‹åŒ–ï¼ˆç¼–ç¨‹æ—¶é—´ï¼‰
+  ///< È·±£³õÊ¼»¯ÕıÈ·Ö´ĞĞºó·½ÄÜ½øĞĞFLASH±à³Ì²Ù×÷£¬FLASH³õÊ¼»¯£¨±à³ÌÊ±¼ä£©
   gunmaInit();
 
-  __enable_irq(); // <--- ç¡®ä¿è¿™ä¸€è¡Œåœ¨ while(1) ä¹‹å‰ï¼
+  __enable_irq(); // <--- È·±£ÕâÒ»ĞĞÔÚ while(1) Ö®Ç°£¡
 
   while (1) {
     CS();
@@ -230,12 +234,12 @@ int32_t main(void) {
 void Timer0_Init(void) {
   stc_bt_cfg_t stcCfg;
 
-  Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE); // å¼€å¯æ—¶é’Ÿé—¨æ§
+  Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE); // ¿ªÆôÊ±ÖÓÃÅ¿Ø
 
   /*
-    stcConfig.enMD = BtMode2;          // è‡ªåŠ¨é‡è£…è½½æ¨¡å¼
-    stcConfig.enCT   = BtTimer;          // å®šæ—¶å™¨æ¨¡å¼
-    stcConfig.enPRS  = BtPCLKDiv1;       // ä¸åˆ†é¢‘
+    stcConfig.enMD = BtMode2;          // ×Ô¶¯ÖØ×°ÔØÄ£Ê½
+    stcConfig.enCT   = BtTimer;          // ¶¨Ê±Æ÷Ä£Ê½
+    stcConfig.enPRS  = BtPCLKDiv1;       // ²»·ÖÆµ
     */
 
   stcCfg.enGateP = BtPositive;
@@ -244,27 +248,27 @@ void Timer0_Init(void) {
   stcCfg.enTog = BtTogDisable;
   stcCfg.enCT = BtTimer;
   stcCfg.enMD = BtMode2;
-  Bt_Init(TIM0, &stcCfg);           // åˆå§‹åŒ–
+  Bt_Init(TIM0, &stcCfg);           // ³õÊ¼»¯
 
 
 
-  Bt_ClearIntFlag(TIM0);               // æ¸…é™¤ä¸­æ–­æ ‡å¿—
-  Bt_EnableIrq(TIM0);                  // ä½¿èƒ½å®šæ—¶å™¨ä¸­æ–­;            
-  EnableNvic(TIM0_IRQn, IrqLevel3, TRUE); // ä½¿èƒ½ NVIC ä¸­æ–­
+  Bt_ClearIntFlag(TIM0);               // Çå³ıÖĞ¶Ï±êÖ¾
+  Bt_EnableIrq(TIM0);                  // Ê¹ÄÜ¶¨Ê±Æ÷ÖĞ¶Ï;            
+  EnableNvic(TIM0_IRQn, IrqLevel3, TRUE); // Ê¹ÄÜ NVIC ÖĞ¶Ï
 
-  // å‡è®¾ PCLK æ˜¯ 24MHzï¼Œè®¡ç®— 1ms çš„é‡è£…è½½å€¼
-// å…³é”®ï¼šå¿…é¡»åŒæ—¶è®¾ç½®é‡è£…è½½å€¼ (ARR)
+  // ¼ÙÉè PCLK ÊÇ 24MHz£¬¼ÆËã 1ms µÄÖØ×°ÔØÖµ
+// ¹Ø¼ü£º±ØĞëÍ¬Ê±ÉèÖÃÖØ×°ÔØÖµ (ARR)
 // 24000 å¯¹åº” 1ms @ 24MHz
   uint16_t u16Period = 65536 - 3500;
   Bt_ARRSet(TIM0, u16Period);
   Bt_Cnt16Set(TIM0, u16Period);
-  Bt_Run(TIM0);                        // å¯åŠ¨å®šæ—¶å™¨
+  Bt_Run(TIM0);                        // Æô¶¯¶¨Ê±Æ÷
 }
 
 
 void Tim0_IRQHandler(void) {
   if (TRUE == Bt_GetIntFlag(TIM0)) {
-    u32SystemTick++;                 // è¿™é‡Œçš„å˜é‡è®°å¾—åŠ  volatile
+    u32SystemTick++;                 // ÕâÀïµÄ±äÁ¿¼ÇµÃ¼Ó volatile
     Bt_ClearIntFlag(TIM0);
   }
 }
@@ -273,14 +277,14 @@ void SoftUart_Init(void) {
   stc_gpio_cfg_t stcGpioCfg;
   stc_bt_cfg_t   stcCfg;
 
-  // 1. å¼€å¯å¤–è®¾æ—¶é’Ÿ
+  // 1. ¿ªÆôÍâÉèÊ±ÖÓ
   Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE);
   Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE);
 
-  // 2. é…ç½® P35 (RX) - è¾“å…¥ + ä¸Šæ‹‰ + ä¸‹é™æ²¿ä¸­æ–­
+  // 2. ÅäÖÃ P35 (RX) - ÊäÈë + ÉÏÀ­ + ÏÂ½µÑØÖĞ¶Ï
   DDL_ZERO_STRUCT(stcGpioCfg);
   stcGpioCfg.enDir = GpioDirIn;
-  stcGpioCfg.enPu = GpioPuEnable;  // å¼€å¯å†…éƒ¨ä¸Šæ‹‰ï¼Œéå¸¸å…³é”®
+  stcGpioCfg.enPu = GpioPuEnable;  // ¿ªÆôÄÚ²¿ÉÏÀ­£¬·Ç³£¹Ø¼ü
   //stcGpioCfg.enIrq = GpioIrqFalling;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
 
@@ -289,58 +293,59 @@ void SoftUart_Init(void) {
   stcGpioCfg.enPu = GpioPuDisable;
   //stcGpioCfg.enIrq = GpioIrqDisable;
   Gpio_Init(GpioPort3, GpioPin6, &stcGpioCfg);
-  Gpio_WriteOutputIO(GpioPort3, GpioPin6, TRUE); // ç©ºé—²æ€ä¸ºé«˜
+  Gpio_WriteOutputIO(GpioPort3, GpioPin6, TRUE); // ¿ÕÏĞÌ¬Îª¸ß
 
   // 4. é…ç½® Timer0 (Base Timer)
-  //æ‰“å¼€BTå¤–è®¾æ—¶é’Ÿ
+  //´ò¿ªBTÍâÉèÊ±ÖÓ
   Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE);
 
-  // 3. é…ç½® TIM2 (ä¸“é—¨æœåŠ¡è½¯ä»¶ä¸²å£)
+  // 3. ÅäÖÃ TIM2 (×¨ÃÅ·şÎñÈí¼ş´®¿Ú)
   stcCfg.enGateP = BtPositive;
   stcCfg.enGate = BtGateDisable;
-  stcCfg.enPRS = BtPCLKDiv1; // 24MHz ä¸åˆ†é¢‘
+  stcCfg.enPRS = BtPCLKDiv1; // 24MHz ²»·ÖÆµ
   stcCfg.enTog = BtTogDisable;
   stcCfg.enCT = BtTimer;
-  stcCfg.enMD = BtMode2;    // 16ä½è‡ªåŠ¨é‡è£…æ¨¡å¼
+  stcCfg.enMD = BtMode2;    // 16Î»×Ô¶¯ÖØ×°Ä£Ê½
   Bt_Init(TIM2, &stcCfg);      // ä½¿ç”¨ TIM2
 
-  //TIM2ä¸­æ–­ä½¿èƒ½
+  //TIM2ÖĞ¶ÏÊ¹ÄÜ
   Bt_ClearIntFlag(TIM2);
   Bt_EnableIrq(TIM2);
   EnableNvic(TIM2_IRQn, IrqLevel0, TRUE);
 
-  // 5. ä¸­æ–­ä½¿èƒ½
+  // 5. ÖĞ¶ÏÊ¹ÄÜ
   //EnableNvic(PORT3_IRQn, IrqLevel3, TRUE);
   //EnableNvic(TIM0_IRQn, IrqLevel2, TRUE);
   //Bt_EnableIrq(TIM0);
 
-  // å¿…é¡»æ˜ç¡®å¼€å¯ P35 çš„ä¸‹é™æ²¿ä¸­æ–­è§¦å‘
-  // --- å…³é”®ï¼šå¿…é¡»æ‰‹åŠ¨å¼€å¯å¼•è„šä¸­æ–­ ---
+  // ±ØĞëÃ÷È·¿ªÆô P35 µÄÏÂ½µÑØÖĞ¶Ï´¥·¢
+  // --- ¹Ø¼ü£º±ØĞëÊÖ¶¯¿ªÆôÒı½ÅÖĞ¶Ï ---
   Gpio_ClearIrq(GpioPort3, GpioPin5);
   Gpio_EnableIrq(GpioPort3, GpioPin5, GpioIrqFalling);
   EnableNvic(PORT3_IRQn, IrqLevel1, TRUE);
 }
 
 
-// å¤„ç† P35 èµ·å§‹ä½è§¦å‘
+// ´¦Àí P35 ÆğÊ¼Î»´¥·¢
 void Port3_IRQHandler(void) {
 
   if (TRUE == Gpio_GetIrqStatus(GpioPort3, GpioPin5)) {
     //printf("p3\n");
     if (!g_bRxBusy) {
-      Bt_Stop(TIM2); // å¼ºåˆ¶åœä¸€ä¸‹ï¼Œç¡®ä¿ä¸‡æ— ä¸€å¤±
+      Bt_Stop(TIM2); // Ç¿ÖÆÍ£Ò»ÏÂ£¬È·±£ÍòÎŞÒ»Ê§
       Bt_ClearIntFlag(TIM2);
 
       g_bRxBusy = TRUE;
       g_u8RxBitCnt = 0;
       g_u8RxData = 0;
       g_u32ResetCount = 1000;
+      g_u32RxBusyTick = Get_SysTick();   /* ¼ÇÂ¼±¾´Î½ÓÊÕ¿ªÊ¼Ê±¿Ì */
 
-      // è®¾ä¸º 1.5 å€ä½å®½å»¶æ—¶ï¼Œå¯¹å‡†ç¬¬ä¸€ä¸ªæ•°æ®ä½ä¸­å¿ƒ
+      // ÉèÎª 1.5 ±¶Î»¿íÑÓÊ±£¬¶Ô×¼µÚÒ»¸öÊı¾İÎ»ÖĞĞÄ
       Bt_Cnt16Set(TIM2, T0_1_5_BIT);
       Bt_Run(TIM2);
 
-      // æ¥æ”¶æœŸé—´æš‚æ—¶å…³é—­å¼•è„šä¸­æ–­
+      // ½ÓÊÕÆÚ¼äÔİÊ±¹Ø±ÕÒı½ÅÖĞ¶Ï
       Gpio_DisableIrq(GpioPort3, GpioPin5, GpioIrqFalling);
     }
     Gpio_ClearIrq(GpioPort3, GpioPin5);
@@ -351,31 +356,31 @@ void Port3_IRQHandler(void) {
 void Tim2_IRQHandler(void) {
 
   if (TRUE == Bt_GetIntFlag(TIM2)) {
-    Bt_ClearIntFlag(TIM2); // å¿…é¡»ç¬¬ä¸€æ—¶é—´æ¸…é™¤ï¼Œå¦åˆ™ä¼šå½±å“ä¸‹æ¬¡ä¸­æ–­è¿›å…¥æ—¶é—´
+    Bt_ClearIntFlag(TIM2); // ±ØĞëµÚÒ»Ê±¼äÇå³ı£¬·ñÔò»áÓ°ÏìÏÂ´ÎÖĞ¶Ï½øÈëÊ±¼ä
     if (g_bRxBusy == TRUE) // ä½¿ç”¨ä½ å®šä¹‰çš„å…¨å±€å¸ƒå°”å˜é‡
     {
       if (g_u8RxBitCnt < 8) {
-        // å…ˆé‡‡æ ·ï¼Œå†ç§»ä½
+        // ÏÈ²ÉÑù£¬ÔÙÒÆÎ»
         g_u8RxData >>= 1;
         if (TRUE == Gpio_GetInputIO(GpioPort3, GpioPin5)) {
           g_u8RxData |= 0x80;
         }
         g_u8RxBitCnt++;
 
-        // è®¾ç½®ä¸‹ä¸€æ¬¡é‡‡æ ·çš„å®šæ—¶ï¼ˆ1.0ä¸ªä½å®½ï¼‰
+        // ÉèÖÃÏÂÒ»´Î²ÉÑùµÄ¶¨Ê±£¨1.0¸öÎ»¿í£©
         Bt_Cnt16Set(TIM2, T0_1_0_BIT);
       } else {
         Bt_Stop(TIM2);
-        Bt_ClearIntFlag(TIM2); // åŠ¡å¿…æ¸…ç†å®šæ—¶å™¨æ ‡å¿—
+        Bt_ClearIntFlag(TIM2); // Îñ±ØÇåÀí¶¨Ê±Æ÷±êÖ¾
         g_bRxBusy = FALSE;
         g_u32ResetCount = 0;
-        // å°†æ”¶åˆ°çš„æ•°æ®å­˜å…¥ç¼“å†²åŒº
+        // ½«ÊÕµ½µÄÊı¾İ´æÈë»º³åÇø
         g_u8RxBuf[g_u8NextW] = g_u8RxData;
-        g_u8NextW = (g_u8NextW + 1) % RX_BUF_SIZE; // å¾ªç¯å†™å…¥
+        g_u8NextW = (g_u8NextW + 1) % RX_BUF_SIZE; // Ñ­»·Ğ´Èë
 
-        // å…³é”®ï¼šé‡ç½®è®¡æ•°å¯„å­˜å™¨ï¼Œé˜²æ­¢æ®‹ç•™å€¼å¹²æ‰°ä¸‹ä¸€æ¬¡èµ·å§‹ä½è§¦å‘
+        // ¹Ø¼ü£ºÖØÖÃ¼ÆÊı¼Ä´æÆ÷£¬·ÀÖ¹²ĞÁôÖµ¸ÉÈÅÏÂÒ»´ÎÆğÊ¼Î»´¥·¢
         Bt_Cnt16Set(TIM2, T0_1_0_BIT);
-        // é‡æ–°å¯ç”¨å‰ï¼Œå…ˆæ¸…ç†æ‰åˆšæ‰å¯èƒ½ç§¯å‹çš„å¹²æ‰°ä¸­æ–­
+        // ÖØĞÂÆôÓÃÇ°£¬ÏÈÇåÀíµô¸Õ²Å¿ÉÄÜ»ıÑ¹µÄ¸ÉÈÅÖĞ¶Ï
         Gpio_ClearIrq(GpioPort3, GpioPin5);
         Gpio_EnableIrq(GpioPort3, GpioPin5, GpioIrqFalling);
       }
@@ -387,18 +392,18 @@ void Tim2_IRQHandler(void) {
 
 void uart_data_loop() {
 
-  // å¦‚æœè¯»å†™æŒ‡é’ˆä¸ç­‰ï¼Œè¯´æ˜ç¼“å†²åŒºé‡Œæœ‰æ²¡è¯»å®Œçš„æ•°æ®
-  if (g_u32ResetCount > 1) {
-    g_u32ResetCount--;
-  } else {
-    if (g_u32ResetCount == 1) {
-      g_bRxBusy = FALSE;
-      g_u32ResetCount = 0;
-      Bt_Cnt16Set(TIM2, T0_1_0_BIT);
-      // é‡æ–°å¯ç”¨å‰ï¼Œå…ˆæ¸…ç†æ‰åˆšæ‰å¯èƒ½ç§¯å‹çš„å¹²æ‰°ä¸­æ–­
-      Gpio_ClearIrq(GpioPort3, GpioPin5);
-      Gpio_EnableIrq(GpioPort3, GpioPin5, GpioIrqFalling);
-    }
+  // Èç¹û¶ÁĞ´Ö¸Õë²»µÈ£¬ËµÃ÷»º³åÇøÀïÓĞÃ»¶ÁÍêµÄÊı¾İ
+  /* ÓÃ tick ³¬Ê±Ìæ´úÖ÷Ñ­»·¼ÆÊı£º100 tick Ô¼ 117ms£¨1 tick = 1.167ms£©¡£
+   * Ô­ÊµÏÖÒªµÈÖ÷Ñ­»·ÅÜÂú 1000 ÂÖ£¬¶ø CS() ÓĞ¿¨Ê±Ò»ÂÖ¾ÍÒª 100~230ms£¬
+   * ½á¹ûÊÇ²ĞÖ¡ÆÚ¼äÉÏÎ»»úÖ¸Áî±»ÍÌµôÊıÃë£¬±íÏÖÎª¡°¸éÒ»»áÔÙË¢ÌØ±ğÂı¡±¡£ */
+  if (g_bRxBusy && (Get_SysTick() - g_u32RxBusyTick) > 100) {
+    g_bRxBusy = FALSE;
+    g_u32ResetCount = 0;
+    g_u32RxBusyTick = 0;
+    Bt_Cnt16Set(TIM2, T0_1_0_BIT);
+    /* ÖØĞÂÆôÓÃÇ°£¬ÏÈÇåÀíµô¸Õ²Å¿ÉÄÜ»ıÑ¹µÄ¸ÉÈÅÖĞ¶Ï */
+    Gpio_ClearIrq(GpioPort3, GpioPin5);
+    Gpio_EnableIrq(GpioPort3, GpioPin5, GpioIrqFalling);
   }
   if (g_u8NextR != g_u8NextW) {
 
@@ -407,15 +412,15 @@ void uart_data_loop() {
     __disable_irq();
     uint8_t data_to_send = g_u8RxBuf[g_u8NextR];
     //printf(" %02x ", data_to_send);
-    g_u8NextR = (g_u8NextR + 1) % RX_BUF_SIZE; // ç§»åŠ¨è¯»æŒ‡é’ˆ
+    g_u8NextR = (g_u8NextR + 1) % RX_BUF_SIZE; // ÒÆ¶¯¶ÁÖ¸Õë
     __enable_irq();
-    // æ‰§è¡Œå‘é€
+    // Ö´ĞĞ·¢ËÍ
     //SoftUart_SendByte(data_to_send);
     gunmaDataProcess(data_to_send);
     // å…³é”®ï¼šå‘å®Œåå–‚ç‹—
     Wdt_Feed();
 
-    // ç»™ä¸Šä½æœºå’Œç¡¬ä»¶ä¸€ç‚¹æ—¶é—´åˆ‡æ¢çŠ¶æ€ï¼Œé˜²æ­¢è¿ç»­å‘é€é˜»å¡ RX
+    // ¸øÉÏÎ»»úºÍÓ²¼şÒ»µãÊ±¼äÇĞ»»×´Ì¬£¬·ÀÖ¹Á¬Ğø·¢ËÍ×èÈû RX
     for (volatile int i = 0; i < 500; i++);
   }
 
@@ -438,19 +443,19 @@ void SoftUart_SendByte(uint8_t u8Data) {
   // 2400 æ³¢ç‰¹ç‡ï¼š10000
   uint16_t u16Period = 65536 - 10000; // 2500 9920   
 
-  __disable_irq(); // å¿…é¡»å…³ä¸­æ–­ï¼Œä¿è¯æ—¶åºæ˜¯çº¯å‡€çš„
-  // 1. å‘é€å‰åŠ é”ï¼šç¦æ­¢ TIM2 ä¸­æ–­ï¼Œé˜²æ­¢å¹²æ‰°å‘é€å¾ªç¯
+  __disable_irq(); // ±ØĞë¹ØÖĞ¶Ï£¬±£Ö¤Ê±ĞòÊÇ´¿¾»µÄ
+  // 1. ·¢ËÍÇ°¼ÓËø£º½ûÖ¹ TIM2 ÖĞ¶Ï£¬·ÀÖ¹¸ÉÈÅ·¢ËÍÑ­»·
   Bt_Stop(TIM0);
   Bt_DisableIrq(TIM2);
 
-  // --- èµ·å§‹ä½ ---
+  // --- ÆğÊ¼Î» ---
   Gpio_WriteOutputIO(GpioPort3, GpioPin6, FALSE);
   Bt_Cnt16Set(TIM2, u16Period);
   Bt_Run(TIM2);
-  while (Bt_GetIntFlag(TIM2) == FALSE); // ç¡¬ä»¶æ­»ç­‰ï¼Œä¸å—è½¯ä»¶è¿è¡Œé€Ÿåº¦å½±å“
+  while (Bt_GetIntFlag(TIM2) == FALSE); // Ó²¼şËÀµÈ£¬²»ÊÜÈí¼şÔËĞĞËÙ¶ÈÓ°Ïì
   Bt_ClearIntFlag(TIM2);
 
-  // --- æ•°æ®ä½ (8ä½) ---
+  // --- Êı¾İÎ» (8Î») ---
   for (uint8_t i = 0; i < 8; i++) {
     Gpio_WriteOutputIO(GpioPort3, GpioPin6, (u8Data & 0x01));
     u8Data >>= 1;
@@ -459,22 +464,22 @@ void SoftUart_SendByte(uint8_t u8Data) {
     Bt_ClearIntFlag(TIM2);
   }
 
-  // --- åœæ­¢ä½ ---
+  // --- Í£Ö¹Î» ---
   Gpio_WriteOutputIO(GpioPort3, GpioPin6, TRUE);
   Bt_Cnt16Set(TIM2, u16Period);
   while (Bt_GetIntFlag(TIM2) == FALSE);
   Bt_ClearIntFlag(TIM2);
 
-  Bt_Cnt16Set(TIM2, u16Period); // ç¬¬äºŒä¸ªåœæ­¢ä½å‘¨æœŸ
+  Bt_Cnt16Set(TIM2, u16Period); // µÚ¶ş¸öÍ£Ö¹Î»ÖÜÆÚ
   while (Bt_GetIntFlag(TIM2) == FALSE);
   Bt_ClearIntFlag(TIM2);
 
   Bt_Stop(TIM2); // å‘å®Œå…³é—­
   Bt_Run(TIM0);
   __enable_irq();
-  // 2. å‘é€å®Œè§£é”ï¼šé‡æ–°å…è®¸ TIM2 ä¸­æ–­ï¼Œå‡†å¤‡æ¥æ”¶æ•°æ®
-  Bt_ClearIntFlag(TIM2); // æ¸…é™¤å‘é€ç•™ä¸‹çš„æ ‡å¿—ä½
-  Bt_EnableIrq(TIM2);    // é‡æ–°å¼€å¯ä¸­æ–­ä½¿èƒ½
+  // 2. ·¢ËÍÍê½âËø£ºÖØĞÂÔÊĞí TIM2 ÖĞ¶Ï£¬×¼±¸½ÓÊÕÊı¾İ
+  Bt_ClearIntFlag(TIM2); // Çå³ı·¢ËÍÁôÏÂµÄ±êÖ¾Î»
+  Bt_EnableIrq(TIM2);    // ÖØĞÂ¿ªÆôÖĞ¶ÏÊ¹ÄÜ
   //delay10us(10);
 
 }
@@ -487,11 +492,11 @@ void SPI1_Init(void) {
 
   Sysctrl_SetPeripheralGate(SysctrlPeripheralSpi, TRUE);
 
-  //SPI0æ¨¡å—é…ç½®ï¼šä¸»æœº
-  SpiInitStruct.enSpiMode = SpiMskMaster;   //é…ç½®ä½ä¸»æœºæ¨¡å¼
-  SpiInitStruct.enPclkDiv = SpiClkMskDiv2;  //æ³¢ç‰¹ç‡ï¼šfsys/2 = 12MHz @24MHz ä¸»é¢‘ï¼ˆRC522 ä¸Šé™ 10MHzï¼Œå®æµ‹ä¸ç¨³åˆ™é€€ Div4=6MHzï¼‰
-  SpiInitStruct.enCPHA = SpiMskCphafirst;//ç¬¬ä¸€è¾¹æ²¿é‡‡æ ·
-  SpiInitStruct.enCPOL = SpiMskcpollow;  //ææ€§ä¸ºé«˜
+  //SPI0Ä£¿éÅäÖÃ£ºÖ÷»ú
+  SpiInitStruct.enSpiMode = SpiMskMaster;   //ÅäÖÃÎ»Ö÷»úÄ£Ê½
+  SpiInitStruct.enPclkDiv = SpiClkMskDiv2;  //²¨ÌØÂÊ£ºfsys/2 = 12MHz @24MHz Ö÷Æµ£¨RC522 ÉÏÏŞ 10MHz£¬Êµ²â²»ÎÈÔòÍË Div4=6MHz£©
+  SpiInitStruct.enCPHA = SpiMskCphafirst;//µÚÒ»±ßÑØ²ÉÑù
+  SpiInitStruct.enCPOL = SpiMskcpollow;  //¼«ĞÔÎª¸ß
   Spi_Init(M0P_SPI, &SpiInitStruct);
 
 
@@ -499,9 +504,9 @@ void SPI1_Init(void) {
 
 /**
  ******************************************************************************
- ** \brief  åˆå§‹åŒ–å¤–éƒ¨GPIOå¼•è„š
+ ** \brief  ³õÊ¼»¯Íâ²¿GPIOÒı½Å
  **
- ** \return æ— 
+ ** \return ÎŞ
  ******************************************************************************/
 static void App_GpioInit(void) {
   stc_gpio_cfg_t GpioInitStruct;
@@ -531,17 +536,17 @@ static void App_GpioInit(void) {
 
 
 
-  ///< ç«¯å£æ–¹å‘é…ç½®->è¾“å…¥
+  ///< ¶Ë¿Ú·½ÏòÅäÖÃ->ÊäÈë
   GpioInitStruct.enDir = GpioDirIn;
-  ///< ç«¯å£é©±åŠ¨èƒ½åŠ›é…ç½®->é«˜é©±åŠ¨èƒ½åŠ›
+  ///< ¶Ë¿ÚÇı¶¯ÄÜÁ¦ÅäÖÃ->¸ßÇı¶¯ÄÜÁ¦
   GpioInitStruct.enDrv = GpioDrvL;
-  ///< ç«¯å£ä¸Šä¸‹æ‹‰é…ç½®->æ— 
+  ///< ¶Ë¿ÚÉÏÏÂÀ­ÅäÖÃ->ÎŞ
   GpioInitStruct.enPu = GpioPuDisable;
   GpioInitStruct.enPd = GpioPdDisable;
-  ///< ç«¯å£å¼€æ¼è¾“å‡ºé…ç½®->å¼€æ¼è¾“å‡ºå…³é—­
+  ///< ¶Ë¿Ú¿ªÂ©Êä³öÅäÖÃ->¿ªÂ©Êä³ö¹Ø±Õ
   GpioInitStruct.enOD = GpioOdDisable;
 
-  ///< GPIO IO USER KEYåˆå§‹åŒ–
+  ///< GPIO IO USER KEY³õÊ¼»¯
   Gpio_Init(STK_USER_PORT, STK_USER_PIN, &GpioInitStruct);
 
 
@@ -554,20 +559,20 @@ static void App_GpioInit(void) {
 
 /**
  ******************************************************************************
- ** \brief  åˆå§‹åŒ–SPI
+ ** \brief  ³õÊ¼»¯SPI
  **
- ** \return æ— 
+ ** \return ÎŞ
  ******************************************************************************/
 static void App_SPIInit(void) {
   stc_spi_cfg_t  SpiInitStruct;
 
   Sysctrl_SetPeripheralGate(SysctrlPeripheralSpi, TRUE);
 
-  //SPI0æ¨¡å—é…ç½®ï¼šä¸»æœº
-  SpiInitStruct.enSpiMode = SpiMskMaster;   //é…ç½®ä½ä¸»æœºæ¨¡å¼
-  SpiInitStruct.enPclkDiv = SpiClkMskDiv2;  //æ³¢ç‰¹ç‡ï¼šfsys/2 = 12MHz @24MHz ä¸»é¢‘ï¼ˆRC522 ä¸Šé™ 10MHzï¼Œå®æµ‹ä¸ç¨³åˆ™é€€ Div4=6MHzï¼‰
-  SpiInitStruct.enCPHA = SpiMskCphafirst;//ç¬¬ä¸€è¾¹æ²¿é‡‡æ ·
-  SpiInitStruct.enCPOL = SpiMskcpollow;  //ææ€§ä¸ºä½
+  //SPI0Ä£¿éÅäÖÃ£ºÖ÷»ú
+  SpiInitStruct.enSpiMode = SpiMskMaster;   //ÅäÖÃÎ»Ö÷»úÄ£Ê½
+  SpiInitStruct.enPclkDiv = SpiClkMskDiv2;  //²¨ÌØÂÊ£ºfsys/2 = 12MHz @24MHz Ö÷Æµ£¨RC522 ÉÏÏŞ 10MHz£¬Êµ²â²»ÎÈÔòÍË Div4=6MHz£©
+  SpiInitStruct.enCPHA = SpiMskCphafirst;//µÚÒ»±ßÑØ²ÉÑù
+  SpiInitStruct.enCPOL = SpiMskcpollow;  //¼«ĞÔÎªµÍ
   Spi_Init(M0P_SPI, &SpiInitStruct);
 
 
@@ -576,7 +581,7 @@ static void App_SPIInit(void) {
 void App_ClkInit(void) {
   Sysctrl_ClkSourceEnable(SysctrlClkRCL, TRUE);
   Sysctrl_SysClkSwitch(SysctrlClkRCL);
-  Sysctrl_SetRCHTrim(SysctrlRchFreq24MHz);       //é…ç½®ä¸ºå¤–éƒ¨24MHzæ—¶é’Ÿ, GPIOè¾“å‡º24mhzä¸»é¢‘
+  Sysctrl_SetRCHTrim(SysctrlRchFreq24MHz);       //ÅäÖÃÎªÍâ²¿24MHzÊ±ÖÓ, GPIOÊä³ö24mhzÖ÷Æµ
   Sysctrl_SysClkSwitch(SysctrlClkRCH);
   Sysctrl_ClkSourceEnable(SysctrlClkRCL, FALSE);
 
@@ -594,15 +599,15 @@ void App_UartPortCfg(void) {
   ///<TX
   stcGpioCfg.enDir = GpioDirOut;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
-  Gpio_SetAfMode(GpioPort3, GpioPin5, GpioAf1);          //é…ç½®P35 ç«¯å£ä¸ºURART1_TX
+  Gpio_SetAfMode(GpioPort3, GpioPin5, GpioAf1);          //ÅäÖÃP35 ¶Ë¿ÚÎªURART1_TX
 
   ///<RX
   stcGpioCfg.enDir = GpioDirIn;
   Gpio_Init(GpioPort3, GpioPin6, &stcGpioCfg);
-  Gpio_SetAfMode(GpioPort3, GpioPin6, GpioAf1);          //é…ç½®P36 ç«¯å£ä¸ºURART1_RX
+  Gpio_SetAfMode(GpioPort3, GpioPin6, GpioAf1);          //ÅäÖÃP36 ¶Ë¿ÚÎªURART1_RX
 }
 
-///< UART1 ä¸­æ–­æœåŠ¡å‡½æ•°
+///< UART1 ÖĞ¶Ï·şÎñº¯Êı
 void Uart1_IRQHandler(void) {
   uint8_t temp;
   if (TRUE == Uart_GetStatus(M0P_UART1, UartRC)) {
@@ -634,12 +639,12 @@ static void App_PortInit(void) {
   ///<TX
   stcGpioCfg.enDir = GpioDirOut;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
-  Gpio_SetAfMode(GpioPort3, GpioPin5, GpioAf1);          //é…ç½®P35 ç«¯å£ä¸ºURART1_TX
+  Gpio_SetAfMode(GpioPort3, GpioPin5, GpioAf1);          //ÅäÖÃP35 ¶Ë¿ÚÎªURART1_TX
 
   ///<RX
   stcGpioCfg.enDir = GpioDirIn;
   Gpio_Init(GpioPort3, GpioPin6, &stcGpioCfg);
-  Gpio_SetAfMode(GpioPort3, GpioPin6, GpioAf1);          //é…ç½®P36 ç«¯å£ä¸ºURART1_RX
+  Gpio_SetAfMode(GpioPort3, GpioPin6, GpioAf1);          //ÅäÖÃP36 ¶Ë¿ÚÎªURART1_RX
 
 }
 
@@ -649,24 +654,24 @@ static void _UartBaudCfg(void) {
   stc_uart_baud_cfg_t stcBaud;
   stc_bt_cfg_t stcBtCfg;
 
-  //SystemCoreClockUpdate(); // å¿…é¡»è°ƒç”¨ï¼å¼ºåˆ¶åŒæ­¥å½“å‰ä¸»é¢‘å˜é‡
+  //SystemCoreClockUpdate(); // ±ØĞëµ÷ÓÃ£¡Ç¿ÖÆÍ¬²½µ±Ç°Ö÷Æµ±äÁ¿
 
   DDL_ZERO_STRUCT(stcBaud);
   DDL_ZERO_STRUCT(stcBtCfg);
 
-  //å¤–è®¾æ—¶é’Ÿä½¿èƒ½
-  Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE);//æ¨¡å¼0/2å¯ä»¥ä¸ä½¿èƒ½
+  //ÍâÉèÊ±ÖÓÊ¹ÄÜ
+  Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE);//Ä£Ê½0/2¿ÉÒÔ²»Ê¹ÄÜ
   Sysctrl_SetPeripheralGate(SysctrlPeripheralUart1, TRUE);
 
-  stcBaud.bDbaud = 0u;//åŒå€æ³¢ç‰¹ç‡åŠŸèƒ½
-  stcBaud.u32Baud = 9600u;//æ›´æ–°æ³¢ç‰¹ç‡ä½ç½®
-  stcBaud.enMode = UartMode1; //è®¡ç®—æ³¢ç‰¹ç‡éœ€è¦æ¨¡å¼å‚æ•°
+  stcBaud.bDbaud = 0u;//Ë«±¶²¨ÌØÂÊ¹¦ÄÜ
+  stcBaud.u32Baud = 9600u;//¸üĞÂ²¨ÌØÂÊÎ»ÖÃ
+  stcBaud.enMode = UartMode1; //¼ÆËã²¨ÌØÂÊĞèÒªÄ£Ê½²ÎÊı
   stcBaud.u32Pclk = Sysctrl_GetPClkFreq(); // Sysctrl_GetPClkFreq(); //è·å–PCLK
   timer = Uart_SetBaudRate(M0P_UART1, &stcBaud);
 
   stcBtCfg.enMD = BtMode2;
   stcBtCfg.enCT = BtTimer;
-  Bt_Init(TIM1, &stcBtCfg);//è°ƒç”¨basetimer1è®¾ç½®å‡½æ•°äº§ç”Ÿæ³¢ç‰¹ç‡
+  Bt_Init(TIM1, &stcBtCfg);//µ÷ÓÃbasetimer1ÉèÖÃº¯Êı²úÉú²¨ÌØÂÊ
   Bt_ARRSet(TIM1, timer);
   Bt_Cnt16Set(TIM1, timer);
   Bt_Run(TIM1);
@@ -682,10 +687,10 @@ void App_UartInit(void) {
 
   _UartBaudCfg();
 
-  stcCfg.enRunMode = UartMode1;//æµ‹è¯•é¡¹ï¼Œæ›´æ”¹æ­¤å¤„æ¥è½¬æ¢4ç§æ¨¡å¼æµ‹è¯•
+  stcCfg.enRunMode = UartMode1;//²âÊÔÏî£¬¸ü¸Ä´Ë´¦À´×ª»»4ÖÖÄ£Ê½²âÊÔ
   Uart_Init(M0P_UART1, &stcCfg);
 
-  ///< UARTä¸­æ–­é…ç½®
+  ///< UARTÖĞ¶ÏÅäÖÃ
   Uart_EnableIrq(M0P_UART1, UartRxIrq);
   Uart_ClrStatus(M0P_UART1, UartRC);
   EnableNvic(UART1_IRQn, IrqLevel3, TRUE);
@@ -693,12 +698,12 @@ void App_UartInit(void) {
 }
 
 
-// é‡å®šå‘ fputc åˆ° UART0
+// ÖØ¶¨Ïò fputc µ½ UART0
 int fputc(int ch, FILE* f) {
 
   //Uart_SendDataPoll(M0P_UART1,ch);
   SoftUart_SendByte(ch);
-  // 9600æ³¢ç‰¹ç‡ä¸€ä½å¤§çº¦104usï¼Œè¿™é‡Œå»¶æ—¶çº¦150us
+  // 9600²¨ÌØÂÊÒ»Î»´óÔ¼104us£¬ÕâÀïÑÓÊ±Ô¼150us
   for (volatile int i = 0; i < 1000; i++);
   return ch;
 }
