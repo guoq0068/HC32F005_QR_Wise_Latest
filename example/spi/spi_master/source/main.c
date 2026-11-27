@@ -77,7 +77,7 @@
 #define  BTU_4800_1_5  7470
    // 假设系统时钟 PCLK = 24MHz (若为8MHz请重新计算)
    // 9600波特率：1.0位宽=2500个脉冲，1.5位宽=3750个脉冲
-#define T0_1_0_BIT    (65536 - BTU_2400) // 鐣ュ井鍔犲揩閲囨牱  2430 10000 5000
+#define T0_1_0_BIT    (65536 - BTU_2400) // 略微加快采样  2430 10000 5000
 #define T0_1_5_BIT    (65536 - BTU_2400_1_5) // 3400 15000  7500
 
 /******************************************************************************
@@ -214,7 +214,7 @@ int32_t main(void) {
   delay1ms(500);
 
   PcdReset();
-  M500PcdConfigISOType('A');//璁剧疆宸ヤ綔鏂瑰紡
+  M500PcdConfigISOType('A');//设置工作方式
   App_WdtInit();
 
   ///< 确保初始化正确执行后方能进行FLASH编程操作，FLASH初始化（编程时间）
@@ -258,7 +258,7 @@ void Timer0_Init(void) {
 
   // 假设 PCLK 是 24MHz，计算 1ms 的重装载值
 // 关键：必须同时设置重装载值 (ARR)
-// 24000 瀵瑰簲 1ms @ 24MHz
+// 24000 对应  1ms @ 24MHz
   uint16_t u16Period = 65536 - 3500;
   Bt_ARRSet(TIM0, u16Period);
   Bt_Cnt16Set(TIM0, u16Period);
@@ -288,14 +288,14 @@ void SoftUart_Init(void) {
   //stcGpioCfg.enIrq = GpioIrqFalling;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
 
-  // 3. 閰嶇疆 P36 (TX) - 鎺ㄦ尳杈撳嚭
+  // 3. . 配置 P36 (TX) - 推挽输出
   stcGpioCfg.enDir = GpioDirOut;
   stcGpioCfg.enPu = GpioPuDisable;
   //stcGpioCfg.enIrq = GpioIrqDisable;
   Gpio_Init(GpioPort3, GpioPin6, &stcGpioCfg);
   Gpio_WriteOutputIO(GpioPort3, GpioPin6, TRUE); // 空闲态为高
 
-  // 4. 閰嶇疆 Timer0 (Base Timer)
+  // 4.配置 Timer0 (Base Timer)
   //打开BT外设时钟
   Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE);
 
@@ -306,7 +306,7 @@ void SoftUart_Init(void) {
   stcCfg.enTog = BtTogDisable;
   stcCfg.enCT = BtTimer;
   stcCfg.enMD = BtMode2;    // 16位自动重装模式
-  Bt_Init(TIM2, &stcCfg);      // 浣跨敤 TIM2
+  Bt_Init(TIM2, &stcCfg);      //  使用  TIM2
 
   //TIM2中断使能
   Bt_ClearIntFlag(TIM2);
@@ -352,12 +352,12 @@ void Port3_IRQHandler(void) {
   }
 }
 
-// 澶勭悊 Timer0 閲囨牱瑙﹀彂
+// 处理 Timer0 采样触发
 void Tim2_IRQHandler(void) {
 
   if (TRUE == Bt_GetIntFlag(TIM2)) {
     Bt_ClearIntFlag(TIM2); // 必须第一时间清除，否则会影响下次中断进入时间
-    if (g_bRxBusy == TRUE) // 浣跨敤浣犲畾涔夌殑鍏ㄥ眬甯冨皵鍙橀噺
+    if (g_bRxBusy == TRUE) // 使用你定义的全局布尔变量
     {
       if (g_u8RxBitCnt < 8) {
         // 先采样，再移位
@@ -417,7 +417,7 @@ void uart_data_loop() {
     // 执行发送
     //SoftUart_SendByte(data_to_send);
     gunmaDataProcess(data_to_send);
-    // 鍏抽敭锛氬彂瀹屽悗鍠傜嫍
+    // 关键：发完后喂狗
     Wdt_Feed();
 
     // 给上位机和硬件一点时间切换状态，防止连续发送阻塞 RX
@@ -438,9 +438,10 @@ void uart_data_loop() {
 }
 
 void SoftUart_SendByte(uint8_t u8Data) {
-  // 24MHz / 9600 = 2500 鍛ㄦ湡
-  // 4800 娉㈢壒鐜囷細 5000
-  // 2400 娉㈢壒鐜囷細10000
+  // 24MHz / 9600 = 2500 周期
+  // 4800 波特率： 5000
+  // 2400 波特率：10000
+
   uint16_t u16Period = 65536 - 10000; // 2500 9920   
 
   __disable_irq(); // 必须关中断，保证时序是纯净的
@@ -474,7 +475,7 @@ void SoftUart_SendByte(uint8_t u8Data) {
   while (Bt_GetIntFlag(TIM2) == FALSE);
   Bt_ClearIntFlag(TIM2);
 
-  Bt_Stop(TIM2); // 鍙戝畬鍏抽棴
+  Bt_Stop(TIM2); // 发完关闭
   Bt_Run(TIM0);
   __enable_irq();
   // 2. 发送完解锁：重新允许 TIM2 中断，准备接收数据
@@ -514,25 +515,26 @@ static void App_GpioInit(void) {
 
   Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE);
 
-  //SPI0寮曡剼閰嶇疆:涓绘満
+  //SPI0引脚配置:主机
   GpioInitStruct.enDrv = GpioDrvH;
   GpioInitStruct.enDir = GpioDirOut;
 
   Gpio_Init(EVB_SPI_MOSI_PORT, EVB_SPI_MOSI_PIN, &GpioInitStruct);
-  Gpio_SetAfMode(EVB_SPI_MOSI_PORT, EVB_SPI_MOSI_PIN, GpioAf5);        //閰嶇疆寮曡剼SPI_MOSI
+  Gpio_SetAfMode(EVB_SPI_MOSI_PORT, EVB_SPI_MOSI_PIN, GpioAf5);        //配置引脚SPI_MOSI
 
   Gpio_Init(EVB_SPI_CS_PORT, EVB_SPI_CS_PIN, &GpioInitStruct);
-  Gpio_SetAfMode(EVB_SPI_CS_PORT, EVB_SPI_CS_PIN, GpioAf2);         //閰嶇疆寮曡剼SPI_CS
+  Gpio_SetAfMode(EVB_SPI_CS_PORT, EVB_SPI_CS_PIN, GpioAf2);         //配置引脚SPI_CS
 
   Gpio_Init(EVB_SPI_SCK_PORT, EVB_SPI_SCK_PIN, &GpioInitStruct);
-  Gpio_SetAfMode(EVB_SPI_SCK_PORT, EVB_SPI_SCK_PIN, GpioAf1);         //閰嶇疆寮曡剼SPI_SCK
+  Gpio_SetAfMode(EVB_SPI_SCK_PORT, EVB_SPI_SCK_PIN, GpioAf1);         //配置引脚SPI_SCK
 
   Gpio_Init(GpioPort3, GpioPin3, &GpioInitStruct);
   //Gpio_WriteOutputIO(GpioPort3, GpioPin3, TRUE);
 
   GpioInitStruct.enDir = GpioDirIn;
   Gpio_Init(EVB_SPI_MISO_PORT, EVB_SPI_MISO_PIN, &GpioInitStruct);
-  Gpio_SetAfMode(EVB_SPI_MISO_PORT, EVB_SPI_MISO_PIN, GpioAf5);         //閰嶇疆寮曡剼SPI_MISO
+  Gpio_SetAfMode(EVB_SPI_MISO_PORT, EVB_SPI_MISO_PIN, GpioAf5);         //配置引脚SPI_MISO
+
 
 
 
@@ -550,11 +552,11 @@ static void App_GpioInit(void) {
   Gpio_Init(STK_USER_PORT, STK_USER_PIN, &GpioInitStruct);
 
 
-  //鏉夸笂LED
+  //板上LED
   GpioInitStruct.enDrv = GpioDrvH;
   GpioInitStruct.enDir = GpioDirOut;
   Gpio_Init(STK_LED_PORT, STK_LED_PIN, &GpioInitStruct);
-  Gpio_WriteOutputIO(STK_LED_PORT, STK_LED_PIN, FALSE);     //杈撳嚭楂橈紝鐔勭伃LED
+  Gpio_WriteOutputIO(STK_LED_PORT, STK_LED_PIN, FALSE);     //输出高，熄灭LLED
 }
 
 /**
@@ -594,8 +596,7 @@ void App_UartPortCfg(void) {
 
   DDL_ZERO_STRUCT(stcGpioCfg);
 
-  Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE); //浣胯兘GPIO妯″潡鏃堕挓
-
+  Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE); //使能GPIO模块时钟
   ///<TX
   stcGpioCfg.enDir = GpioDirOut;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
@@ -628,13 +629,13 @@ void Uart1_IRQHandler(void) {
 
 }
 
-//涓插彛寮曡剼閰嶇疆
+//引脚配置
 static void App_PortInit(void) {
   stc_gpio_cfg_t stcGpioCfg;
 
   DDL_ZERO_STRUCT(stcGpioCfg);
 
-  Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE); //浣胯兘GPIO妯″潡鏃堕挓
+  Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE); //使能GPIO模块时钟
 
   ///<TX
   stcGpioCfg.enDir = GpioDirOut;
@@ -666,7 +667,7 @@ static void _UartBaudCfg(void) {
   stcBaud.bDbaud = 0u;//双倍波特率功能
   stcBaud.u32Baud = 9600u;//更新波特率位置
   stcBaud.enMode = UartMode1; //计算波特率需要模式参数
-  stcBaud.u32Pclk = Sysctrl_GetPClkFreq(); // Sysctrl_GetPClkFreq(); //鑾峰彇PCLK
+  stcBaud.u32Pclk = Sysctrl_GetPClkFreq(); // Sysctrl_GetPClkFreq(); //获取PCLK
   timer = Uart_SetBaudRate(M0P_UART1, &stcBaud);
 
   stcBtCfg.enMD = BtMode2;

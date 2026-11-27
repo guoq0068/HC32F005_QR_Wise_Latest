@@ -36,6 +36,25 @@ static enum { STATE_SCAN, STATE_WAIT_FEEDBACK, STATE_COOLDOWN } current_state = 
 static uint8_t active_uid[5] = { 0 };
 static volatile uint32_t wait_start_tick = 0;
 
+/* 同一张卡去重（防止卡放在读头上被连续识别、连续播报）：
+ *
+ * 判据 = 「卡片是否真的离开了射频场」，而不是单次读不到：
+ *   - 读卡过程中 PcdRequest 单次失败非常常见（卡片处于 ACTIVE 态、
+ *     天线临界位置等），单次失败绝不能视为卡已离开；
+ *   - 只有连续 CARD_GONE_FAIL_CNT 次读不到，才判定卡已离开并释放去重状态，
+ *     卡片再次靠近时立即重新处理；
+ *   - 另设 CARD_SUPPRESS_MAX_TICK 封顶，防止极端情况下（卡一直不稳定地
+ *     被读到）去重状态永远不释放、导致再也刷不上卡。
+ *
+ * 成功与失败都会调用 CardMarkReported()：同一张卡在流程中可能交替产生
+ * 成功/失败结果，若只抑制成功，卡放读头上会出现「成功-失败-成功」交替播报。 */
+#define CARD_GONE_FAIL_CNT        80u     /* 连续读不到 80 次(~0.8s)才算离开 */
+#define CARD_SUPPRESS_MAX_TICK    25700u  /* 封顶 25700 tick ≈ 30000ms ，仅极端保底 */
+static uint8_t  g_lastSeenUID[4]     = { 0 };  /* 最后一次上报的 UID */
+static uint8_t  g_lastSeenValid      = 0;      /* g_lastSeenUID 是否有效 */
+static uint8_t  g_goneFailCnt        = 0;      /* 连续读不到卡的次数 */
+static uint32_t g_suppressStartTick  = 0;      /* 进入去重状态的时刻（封顶用） */
+
 float buffer = 0;
 
 int exti_t = 1;
@@ -1468,6 +1487,23 @@ void DealWithNewGunma(u8 newGunma, u8 oldGunma) {
  *         = MI_OK，成功
  * 调用  ：外部调用
  */
+/* 记录「该卡已向主板上报」，使同一张卡在场时被静默。
+ * 成功与失败都需调用：同一张卡在流程中可能交替产生两种结果。
+ * 同时重置「连续读不到」计数并记录封顶起点。 */
+static void CardMarkReported(const u8* UID) {
+	if (UID == NULL) {
+		return;
+	}
+	/* 新卡或本卡首次进入去重：重置封顶计时；同卡重复上报不再刷新，
+	 * 否则封顶时间会被无限延后而失效。 */
+	if (!g_lastSeenValid || memcmp(g_lastSeenUID, (const void*)UID, 4) != 0) {
+		g_suppressStartTick = Get_SysTick();
+	}
+	memcpy(g_lastSeenUID, UID, 4);
+	g_lastSeenValid   = 1;
+	g_goneFailCnt     = 0;
+}
+
 char DealWithCard(u8* UID) {
 	u8 result = 0;
 	u8 addr = gGunmaSetting.sector_no == 0 ? 8 : gGunmaSetting.sector_no * 4;
@@ -1483,6 +1519,7 @@ char DealWithCard(u8* UID) {
 		memcpy(buf, UID, 4);
 		memcpy(buf + 4, &gunma, 1);
 		gunmaProtocol_Send(GUNMA_CMD_RECEIVE_CARDNO, buf, 6);
+		CardMarkReported(UID);
 		gGunamICState = GUNMA_IC_STATE_IDLE;
 		return MI_OK;
 	}
@@ -1505,6 +1542,7 @@ char DealWithCard(u8* UID) {
 		buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
 		buf[1] = INVALID_CARD_AUTH_FAIL;
 		gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+		CardMarkReported(UID);
 		return MI_ERR;
 	}
 
@@ -1518,6 +1556,7 @@ char DealWithCard(u8* UID) {
 				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_GUNMA_WRITE_FAIL;
 				buf[1] = INVALID_CARD_7_UID;
 				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+				CardMarkReported(UID);
 				return MI_ERR;
 			}
 		} while (result != MI_OK);
@@ -1541,10 +1580,12 @@ char DealWithCard(u8* UID) {
 		memcpy(buf, UID, 4);
 		memcpy(buf + 4, gunma_buf, 2);
 		gunmaProtocol_Send(GUNMA_CMD_RECEIVE_CARDNO, buf, 6);
+		CardMarkReported(UID);
 	} else {
 		memcpy(buf, UID, 4);
 		memset(buf + 4, 0, 2);
 		gunmaProtocol_Send(GUNMA_CMD_RECEIVE_CARDNO, buf, 6);
+		CardMarkReported(UID);
 	}
 	gGunamICState = GUNMA_IC_STATE_SENDING_IC_CARD;
 	return MI_OK;
@@ -1585,7 +1626,16 @@ void CS(void) {
 	if (status == MI_OK) {
 		s_scanFail = 0;
 		s_everScanned = 1;
+		g_goneFailCnt = 0;   /* 读到卡：清零连续失败计数 */
 	} else {
+		/* 读不到卡：单次失败非常常见（卡片 ACTIVE 态、天线临界位置等），
+		 * 不能视为卡已离开。只有连续 CARD_GONE_FAIL_CNT 次读不到，
+		 * 才判定卡片已离开并释放去重状态，使再次靠近时立即重新处理。 */
+		if (g_lastSeenValid && ++g_goneFailCnt >= CARD_GONE_FAIL_CNT) {
+			g_lastSeenValid = 0;
+			g_goneFailCnt   = 0;
+			DEBUG("card gone, release");
+		}
 		if (s_everScanned && (++s_scanFail >= RC522_SCAN_FAIL_RECOVER_TH)) {
 			s_scanFail = 0;
 			DEBUG("rc522 scan fail x%d, self recover\r\n", RC522_SCAN_FAIL_RECOVER_TH);
@@ -1629,6 +1679,7 @@ void CS(void) {
 						buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_INVALID_CARD;
 						buf[1] = INVALID_CARD_NFC_CPU;
 						gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+						CardMarkReported(SelectedSnr); /* 同卡去重 */
 						PcdHalt();
 					}
 					return;
@@ -1654,6 +1705,23 @@ void CS(void) {
 				Wdt_Feed();
 
 				return;
+			}
+			/* 同卡去重：这张卡已上报过、且尚未判定离开射频场，
+			 * 直接放弃本次处理，使卡放在读头上只播报一次。
+			 * 封顶保护：若去重持续超过 CARD_SUPPRESS_MAX_TICK（卡片一直
+			 * 不稳定地被读到，凑不满连续失败次数），强制释放一次，
+			 * 保证任何情况下都能重新刷卡，不会永久卡死。 */
+			if (g_lastSeenValid && memcmp(g_lastSeenUID, SelectedSnr, 4) == 0) {
+				if ((uint32_t)(current_tick - g_suppressStartTick) < CARD_SUPPRESS_MAX_TICK) {
+					DEBUG("dup card suppressed");
+					PcdHalt();
+					Wdt_Feed();
+					return;
+				}
+				/* 超过封顶时间：释放去重，按新卡处理 */
+				DEBUG("suppress timeout, release");
+				g_lastSeenValid = 0;
+				g_goneFailCnt   = 0;
 			}
 			gGunamICState = GUNMA_IC_STATE_SELECT_CARD;  // 进入选卡阶段
 			memcpy(active_uid, SelectedSnr, 4);
@@ -1698,6 +1766,7 @@ void CS(void) {
 				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_FUZHI_CARD;
 				buf[1] = INVALID_CARD_WRITE_0_SECTOR;
 				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+				CardMarkReported(SelectedSnr); /* 同卡去重：该卡已上报，刷新静默窗口 */
 				PcdHalt();
 				delay1ms(10); // 等待处理完成再处理下一个指令
 				return;
@@ -1708,6 +1777,7 @@ void CS(void) {
 				buf[0] = GUNMA_IC_VERIFY_RESULT_FAIL_FUZHI_CARD;
 				buf[1] = INVALID_CARD_BACK_DOOR;
 				gunmaProtocol_Send(GUNMA_CMD_IC_VERIFY_RESULT, buf, 2);
+				CardMarkReported(SelectedSnr); /* 同卡去重：该卡已上报，刷新静默窗口 */
 				PcdHalt();
 				delay1ms(10);
 				return;
@@ -1743,6 +1813,10 @@ void CS(void) {
 							// 此时卡片回到了标准状态，可以安全认证了
 							if (DealWithCard(SelectedSnr) == MI_OK) {
 								DEBUG("#3#");
+								/* DealWithCard 内部会在每个上报点调用 CardMarkReported，
+								 * 成功与失败均已刷新静默窗口。这里再保做一次，
+								 * 用于 gunmaDeviceId == 0 等未在内部触发的情形保证不漏。 */
+								CardMarkReported(SelectedSnr);
 								Wdt_Feed();
 								return;
 							}
