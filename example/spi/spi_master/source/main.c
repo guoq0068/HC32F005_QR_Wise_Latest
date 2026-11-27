@@ -258,7 +258,7 @@ void Timer0_Init(void) {
 
   // 假设 PCLK 是 24MHz，计算 1ms 的重装载值
 // 关键：必须同时设置重装载值 (ARR)
-// 24000 对应  1ms @ 24MHz
+// 24000 对应 1ms @ 24MHz
   uint16_t u16Period = 65536 - 3500;
   Bt_ARRSet(TIM0, u16Period);
   Bt_Cnt16Set(TIM0, u16Period);
@@ -288,14 +288,14 @@ void SoftUart_Init(void) {
   //stcGpioCfg.enIrq = GpioIrqFalling;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
 
-  // 3. . 配置 P36 (TX) - 推挽输出
+  // 3. 配置 P36 (TX) - 推挽输出
   stcGpioCfg.enDir = GpioDirOut;
   stcGpioCfg.enPu = GpioPuDisable;
   //stcGpioCfg.enIrq = GpioIrqDisable;
   Gpio_Init(GpioPort3, GpioPin6, &stcGpioCfg);
   Gpio_WriteOutputIO(GpioPort3, GpioPin6, TRUE); // 空闲态为高
 
-  // 4.配置 Timer0 (Base Timer)
+  // 4. 配置 Timer0 (Base Timer)
   //打开BT外设时钟
   Sysctrl_SetPeripheralGate(SysctrlPeripheralBt, TRUE);
 
@@ -306,7 +306,7 @@ void SoftUart_Init(void) {
   stcCfg.enTog = BtTogDisable;
   stcCfg.enCT = BtTimer;
   stcCfg.enMD = BtMode2;    // 16位自动重装模式
-  Bt_Init(TIM2, &stcCfg);      //  使用  TIM2
+  Bt_Init(TIM2, &stcCfg);      // 使用 TIM2
 
   //TIM2中断使能
   Bt_ClearIntFlag(TIM2);
@@ -441,7 +441,6 @@ void SoftUart_SendByte(uint8_t u8Data) {
   // 24MHz / 9600 = 2500 周期
   // 4800 波特率： 5000
   // 2400 波特率：10000
-
   uint16_t u16Period = 65536 - 10000; // 2500 9920   
 
   __disable_irq(); // 必须关中断，保证时序是纯净的
@@ -556,7 +555,7 @@ static void App_GpioInit(void) {
   GpioInitStruct.enDrv = GpioDrvH;
   GpioInitStruct.enDir = GpioDirOut;
   Gpio_Init(STK_LED_PORT, STK_LED_PIN, &GpioInitStruct);
-  Gpio_WriteOutputIO(STK_LED_PORT, STK_LED_PIN, FALSE);     //输出高，熄灭LLED
+  Gpio_WriteOutputIO(STK_LED_PORT, STK_LED_PIN, FALSE);     //输出高，熄灭LED
 }
 
 /**
@@ -597,6 +596,7 @@ void App_UartPortCfg(void) {
   DDL_ZERO_STRUCT(stcGpioCfg);
 
   Sysctrl_SetPeripheralGate(SysctrlPeripheralGpio, TRUE); //使能GPIO模块时钟
+
   ///<TX
   stcGpioCfg.enDir = GpioDirOut;
   Gpio_Init(GpioPort3, GpioPin5, &stcGpioCfg);
@@ -629,7 +629,7 @@ void Uart1_IRQHandler(void) {
 
 }
 
-//引脚配置
+//串口引脚配置
 static void App_PortInit(void) {
   stc_gpio_cfg_t stcGpioCfg;
 
